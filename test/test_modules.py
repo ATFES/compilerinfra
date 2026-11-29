@@ -1,0 +1,371 @@
+"""Unit tests for PackageResources and ProductModules (Python 3.10-3.14+)."""
+
+import hashlib
+import importlib
+from pathlib import Path
+import shutil
+import sys
+import warnings
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+
+import compilerinfra.modules as modules_mod
+from compilerinfra.modules import PackageResources, ProductModules
+from compilerinfra.tree import SDK_VERSION, tree, write
+
+
+def _write_assets(assets_root: Path, files: dict[str, bytes]) -> list[dict]:
+    manifest = []
+    for rel_path, content in sorted(files.items()):
+        dest = assets_root / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)
+        if rel_path.startswith("frontend/"):
+            manifest.append(
+                {
+                    "path": rel_path,
+                    "kind": "frontend",
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
+            )
+        elif rel_path.startswith("runtime/"):
+            unit = "/".join(rel_path.split("/")[:2])
+            manifest.append(
+                {
+                    "path": rel_path,
+                    "kind": "runtime",
+                    "unit": unit,
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
+            )
+    return manifest
+
+
+def test_modules_import_without_py314_deprecations():
+    if sys.version_info >= (3, 11):
+        from importlib.resources.abc import ResourceReader as ExpectedReader
+
+        assert issubclass(PackageResources, ExpectedReader)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        importlib.reload(modules_mod)
+
+
+def test_package_resources_contract():
+    directory = Path("frontend/mypkg")
+    files = {
+        directory: b"ignored-dir-placeholder",
+        Path("frontend/mypkg/lut.bin"): b"\x01\x02\x03\x04",
+        Path("frontend/mypkg/schema.json"): b'{"rank": 2}',
+        Path("frontend/mypkg/sub/nested.txt"): b"nested-payload",
+        Path("frontend/other/unrelated.txt"): b"other-package",
+    }
+    reader = PackageResources(files, directory)
+
+    stream_a = reader.open_resource("lut.bin")
+    stream_b = reader.open_resource("lut.bin")
+    assert stream_a is not stream_b
+    assert stream_a.read() == b"\x01\x02\x03\x04"
+    assert reader.open_resource("schema.json").read() == b'{"rank": 2}'
+
+    with pytest.raises(FileNotFoundError):
+        reader.open_resource("missing.bin")
+    with pytest.raises(FileNotFoundError):
+        reader.open_resource("sub")
+    with pytest.raises(FileNotFoundError):
+        reader.resource_path("lut.bin")
+    with pytest.raises(FileNotFoundError):
+        reader.resource_path("missing.bin")
+
+    assert reader.is_resource("lut.bin") is True
+    assert reader.is_resource("schema.json") is True
+    assert reader.is_resource("sub") is False
+    assert reader.is_resource("missing.bin") is False
+
+    assert reader.contents() == {"lut.bin", "schema.json", "sub"}
+
+
+def test_product_modules_frontend_loading_and_resources(tmp_path: Path):
+    lib_dir = tmp_path / "lib"
+    lib_dir.mkdir(parents=True)
+    library = lib_dir / "libdemo.so"
+    library.write_bytes(b"")
+    assets_root = lib_dir / "demo.assets"
+
+    asset_files = {
+        "frontend/python/importer.py": (
+            b"import importlib.resources\n"
+            b"import importlib.util\n"
+            b"import pkg\n"
+            b"from pkg import helper\n\n"
+            b"def root_ir(payload: bytes) -> bytes:\n"
+            b"    assert importlib.util.find_spec('pkg.helper') is not None\n"
+            b"    table = importlib.resources.files(pkg).joinpath('table.json').read_bytes()\n"
+            b"    return payload + b':' + helper.TAG + b':' + table\n"
+        ),
+        "frontend/python/pkg/__init__.py": b"PACKAGE_READY = True\n",
+        "frontend/python/pkg/helper.py": (
+            b"from . import PACKAGE_READY\n"
+            b"assert PACKAGE_READY is True\n"
+            b"TAG = b'ok'\n"
+        ),
+        "frontend/python/pkg/table.json": b'{"v":1}',
+    }
+    description = {
+        "product": {
+            "name": "demo",
+            "frontend": {"language": "python", "entry": "importer:root_ir"},
+        },
+        "runtimes": {},
+        "units": {},
+        "assets": _write_assets(assets_root, asset_files),
+    }
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        loader = ProductModules(library, description)
+    try:
+        assert loader in sys.meta_path
+        out = loader(b"input")
+        assert out == b'input:ok:{"v":1}'
+
+        pkg_reader = loader.get_resource_reader(f"{loader.namespace}.frontend.pkg")
+        assert pkg_reader.is_resource("table.json") is True
+        assert pkg_reader.open_resource("table.json").read() == b'{"v":1}'
+        assert "table.json" in pkg_reader.contents()
+        with pytest.raises(FileNotFoundError):
+            pkg_reader.resource_path("table.json")
+    finally:
+        ns = loader.namespace
+        loader.close()
+
+    assert loader not in sys.meta_path
+    assert not [k for k in sys.modules if k == ns or k.startswith(ns + ".")]
+
+
+def test_product_modules_path_bounds_and_return_type(tmp_path: Path):
+    lib_dir = tmp_path / "lib"
+    lib_dir.mkdir(parents=True)
+    library = lib_dir / "libdemo.so"
+    library.write_bytes(b"")
+    assets_root = lib_dir / "demo.assets"
+
+    # 1. Non-bytes return from frontend entry must raise TypeError.
+    bad_return_assets = _write_assets(
+        assets_root,
+        {"frontend/python/importer.py": b"def root_ir(x):\n    return 'not-bytes'\n"},
+    )
+    desc = {
+        "product": {
+            "name": "demo",
+            "frontend": {"language": "python", "entry": "importer:root_ir"},
+        },
+        "runtimes": {},
+        "units": {},
+        "assets": bad_return_assets,
+    }
+    loader = ProductModules(library, desc)
+    try:
+        with pytest.raises(TypeError, match="must return bytes"):
+            loader(b"x")
+    finally:
+        loader.close()
+
+    # 2. Parent-traversal or absolute asset paths escaping <product>.assets must be rejected.
+    outside = tmp_path / "outside.py"
+    outside.write_bytes(b"def root_ir(x):\n    return b'escaped'\n")
+    for bad_path, pat in (
+        ("frontend/python/../../../../outside.py", "escapes installation"),
+        (str(outside), "not in the subpath"),
+    ):
+        escape_desc = {
+            "product": {
+                "name": "demo",
+                "frontend": {"language": "python", "entry": "importer:root_ir"},
+            },
+            "runtimes": {},
+            "units": {},
+            "assets": [
+                {
+                    "path": bad_path,
+                    "kind": "frontend",
+                    "sha256": hashlib.sha256(outside.read_bytes()).hexdigest(),
+                }
+            ],
+        }
+        with pytest.raises(ValueError, match=pat):
+            ProductModules(library, escape_desc)
+
+
+def test_product_modules_ancestor_runtime_isolation(tmp_path: Path):
+    """Verify runtime/<owner> can import itself and declared ancestors, never descendants, siblings, or frontend."""
+    product_root = tmp_path / "product"
+    product_root.mkdir()
+    write(product_root / "cmake/default.json", {"nodes": {}, "exits": {}})
+    write(
+        product_root / "product.json",
+        {
+            "name": "isolated_demo",
+            "version": "1.0.0",
+            "compilerinfra": SDK_VERSION,
+            "levels": [
+                {"name": "algorithm", "responsibility": "Algorithmic tile ops"},
+                {"name": "execution", "responsibility": "CPU execution schedule"},
+            ],
+            "nodes": [
+                {
+                    "name": "tile",
+                    "level": "algorithm",
+                    "parent": "entry",
+                    "contract": "Tile IR",
+                    "boundaries": ["canonical"],
+                },
+                {
+                    "name": "cpu",
+                    "level": "execution",
+                    "parent": "tile@canonical",
+                    "contract": "CPU IR",
+                    "boundaries": ["tasked"],
+                },
+            ],
+            "exits": [
+                {
+                    "name": "weft",
+                    "at": "cpu@tasked",
+                    "description": "Weft exit",
+                    "boundaries": ["callable"],
+                },
+                {
+                    "name": "ref",
+                    "at": "cpu@tasked",
+                    "description": "Reference sibling exit",
+                    "boundaries": ["callable"],
+                },
+            ],
+            "runtimes": ["tile", "cpu", "weft", "ref"],
+            "frontend": {"language": "python", "entry": "importer:root_ir"},
+            "configuration": "cmake/default.json",
+            "build": {"configure_args": []},
+            "install": {"python": sys.executable},
+        },
+    )
+
+    unit_dirs = [
+        "frontend/python",
+        "levels/algorithm/tile",
+        "levels/execution/cpu",
+        "exits/weft",
+        "exits/ref",
+        "runtime/tile",
+        "runtime/cpu",
+        "runtime/weft",
+        "runtime/ref",
+    ]
+    for udir in unit_dirs:
+        p = product_root / udir
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "CMakeLists.txt").write_text("compilerinfra_unit(SOURCES Stub.cpp)\n")
+
+    source_files = {
+        "frontend/python/importer.py": (
+            b"SECRET = 'frontend_only'\n"
+            b"def root_ir(v: bytes) -> bytes:\n"
+            b"    return v\n"
+        ),
+        "runtime/tile/codec.py": (
+            b"import builtins\n"
+            b"import importlib\n\n"
+            b"TILE_MAGIC = 42\n\n"
+            b"def bad_import_descendant_cpu():\n"
+            b"    import runtime.cpu.runner\n\n"
+            b"def bad_import_descendant_weft_dynamic():\n"
+            b"    return importlib.import_module('runtime.weft.launch')\n\n"
+            b"def bad_import_via_builtins():\n"
+            b"    return builtins.__import__('runtime.cpu.runner')\n\n"
+            b"def bad_import_frontend():\n"
+            b"    import frontend.importer\n\n"
+            b"def bad_import_bare_frontend():\n"
+            b"    import importer\n"
+        ),
+        "runtime/cpu/runner.py": (
+            b"from runtime.tile import codec\n\n"
+            b"CPU_VALUE = codec.TILE_MAGIC + 8\n\n"
+            b"def bad_import_exit():\n"
+            b"    from runtime.weft import launch\n"
+        ),
+        "runtime/weft/__init__.py": b"WEFT_PKG = 'weft'\n",
+        "runtime/weft/launch.py": (
+            b"import importlib\n"
+            b"from . import WEFT_PKG\n"
+            b"from runtime.tile import codec\n"
+            b"import runtime.cpu.runner as cpu_runner\n\n"
+            b"def summary():\n"
+            b"    dyn_tile = importlib.import_module('runtime.tile.codec')\n"
+            b"    return (WEFT_PKG, codec.TILE_MAGIC, cpu_runner.CPU_VALUE, dyn_tile.TILE_MAGIC)\n\n"
+            b"def bad_import_sibling_exit():\n"
+            b"    import runtime.ref.check\n"
+        ),
+        "runtime/ref/check.py": (
+            b"from runtime.cpu import runner\n"
+            b"REF_VALUE = runner.CPU_VALUE\n"
+        ),
+    }
+
+    lib_dir = tmp_path / "install/lib"
+    lib_dir.mkdir(parents=True)
+    library = lib_dir / "libisolated_demo.so"
+    library.write_bytes(b"")
+    assets_root = lib_dir / "isolated_demo.assets"
+
+    for rel_path, content in source_files.items():
+        src = product_root / rel_path
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_bytes(content)
+
+    model = tree(product_root)
+    for asset in model["assets"]:
+        src_path = Path(asset.pop("source"))
+        dst = assets_root / asset["path"]
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_path, dst)
+
+    loader = ProductModules(library, model)
+    try:
+        # Allowed self + ancestor runtime imports succeed.
+        weft_launch = loader.runtime("weft", "launch")
+        assert weft_launch.summary() == ("weft", 42, 50, 42)
+
+        cpu_runner = loader.runtime("cpu", "runner")
+        assert cpu_runner.CPU_VALUE == 50
+
+        ref_check = loader.runtime("ref", "check")
+        assert ref_check.REF_VALUE == 50
+
+        # Forbidden descendant, sibling, and frontend imports raise ImportError.
+        tile_codec = loader.runtime("tile", "codec")
+        with pytest.raises(ImportError, match=r"runtime/tile cannot import runtime\.cpu"):
+            tile_codec.bad_import_descendant_cpu()
+        with pytest.raises(ImportError, match=r"runtime/tile cannot import runtime\.weft"):
+            tile_codec.bad_import_descendant_weft_dynamic()
+        with pytest.raises(ImportError, match=r"runtime/tile cannot import runtime\.cpu"):
+            tile_codec.bad_import_via_builtins()
+        with pytest.raises(ImportError, match=r"runtime/tile cannot import frontend"):
+            tile_codec.bad_import_frontend()
+        with pytest.raises(ImportError, match=r"runtime/tile cannot import frontend"):
+            tile_codec.bad_import_bare_frontend()
+
+        with pytest.raises(ImportError, match=r"runtime/cpu cannot import runtime\.weft"):
+            cpu_runner.bad_import_exit()
+
+        with pytest.raises(ImportError, match=r"runtime/weft cannot import runtime\.ref"):
+            weft_launch.bad_import_sibling_exit()
+
+        with pytest.raises(ValueError, match="unknown runtime unknown"):
+            loader.runtime("unknown", "")
+        with pytest.raises(ModuleNotFoundError):
+            loader.runtime("tile", "nonexistent")
+    finally:
+        loader.close()
