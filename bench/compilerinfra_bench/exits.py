@@ -20,7 +20,7 @@ class ExitSpec:
     valid: bool = True
 
 
-def _parse_exits_mapping(raw: Any, *, origin: str) -> dict[str, ExitSpec]:
+def parse_exits_mapping(raw: Any, *, origin: str = "layout") -> dict[str, ExitSpec]:
     entries: dict[str, Mapping[str, Any]] = {}
     if isinstance(raw, Mapping):
         for k, v in raw.items():
@@ -89,7 +89,7 @@ def discover_product_exits(
 
             with Compiler(so_path, dict(configuration) if configuration is not None else None) as compiler:
                 desc = compiler.describe()
-            return _parse_exits_mapping(desc.get("exits", {}), origin=str(so_path))
+            return parse_exits_mapping(desc.get("exits", {}), origin=str(so_path))
 
     if configuration is not None or explicit_lib is not None:
         raise FileNotFoundError(f"compiled library for {package_name!r} not found")
@@ -97,7 +97,7 @@ def discover_product_exits(
     for json_path in json_candidates:
         if json_path.is_file():
             decl = json.loads(json_path.read_text(encoding="utf-8"))
-            return _parse_exits_mapping(decl.get("exits", []), origin=str(json_path))
+            return parse_exits_mapping(decl.get("exits", []), origin=str(json_path))
 
     return {}
 

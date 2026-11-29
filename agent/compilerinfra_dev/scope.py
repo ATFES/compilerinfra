@@ -393,6 +393,63 @@ class Scope:
             hits=None if events is None else [event for event in events if hit(event)],
         )
 
+    def _bench_context(self, id):
+        if id != "base" or self.base_key is not None:
+            c = self.values[self.key(id)]
+            desc = c.description
+            interpreter = c.worker.interpreter
+        elif (self.workspace / "product.json").is_file():
+            desc = tree(self.workspace, complete=False)
+            interpreter = None
+        else:
+            raise ValueError(
+                "open an installed product with --library or run inside a product --workspace"
+            )
+        bench_cfg = desc["product"].get("bench")
+        if not bench_cfg or not bench_cfg.get("package"):
+            raise ValueError("product declares no bench.package in product.json")
+        return bench_cfg["package"], desc.get("exits", {}), interpreter
+
+    def _call_bench_query(self, id, method: str, payload: dict):
+        pkg_name, exits_map, interpreter = self._bench_context(id)
+        try:
+            adapter = import_module(pkg_name)
+        except ModuleNotFoundError:
+            if not interpreter:
+                raise
+            code = (
+                "import importlib, json, sys; "
+                "req = json.loads(sys.stdin.read()); "
+                "mod = importlib.import_module(req['pkg']); "
+                "out = getattr(mod, req['method'])(**req['kwargs']); "
+                "print(json.dumps(out, ensure_ascii=False))"
+            )
+            proc = subprocess.run(
+                [interpreter, "-c", code],
+                input=json.dumps({"pkg": pkg_name, "method": method, "kwargs": {**payload, "exits": exits_map}}),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            return json.loads(proc.stdout)
+        return getattr(adapter, method)(**payload, exits=exits_map)
+
+    def bench_list(
+        self,
+        id: str = "base",
+        family: str | None = None,
+        exit: str | None = None,
+        device_kind: str | None = None,
+    ):
+        return self._call_bench_query(
+            id,
+            "bench_list",
+            {"family": family, "exit": exit, "device_kind": device_kind},
+        )
+
+    def bench_describe(self, workload: str, id: str = "base"):
+        return self._call_bench_query(id, "bench_describe", {"workload": workload})
+
     async def measure(self, id, workload, output_dir, compilation_id=None):
         key = self.key(id)
         c = self.values[key]

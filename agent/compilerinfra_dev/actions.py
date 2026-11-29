@@ -106,7 +106,25 @@ class Catalog:
             """Probe this installed compiler's optional target dependencies."""
             key = scope.key(compiler)
             return scope.values[key].worker.call("doctor", key)
+
+        def bench_list(
+            compiler: str = "base",
+            family: str | None = None,
+            exit: str | None = None,
+            device_kind: str | None = None,
+        ):
+            """List Bench workloads joined with this product's declared exits and device kinds."""
+            return scope.bench_list(
+                compiler, family=family, exit=exit, device_kind=device_kind
+            )
+
+        def bench_describe(workload: str, compiler: str = "base"):
+            """Describe a Bench workload's source file:line, reachable exits, devices, and references."""
+            return scope.bench_describe(workload, compiler)
+
         action("doctor", doctor)
+        action("bench-list", bench_list)
+        action("bench-describe", bench_describe)
         action("compile", compile_ir)
         if scope.profile == "runtime":
             return

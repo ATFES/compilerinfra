@@ -1,6 +1,6 @@
 """CompilerInfra domain-independent benchmark harness and numerical verdict package."""
 
-from .exits import ExitSpec, discover_product_exits, resolve_device_for_kind
+from .exits import ExitSpec, discover_product_exits, parse_exits_mapping, resolve_device_for_kind
 from .numerics import (
     IndexLookupSpec,
     ProbeSpec,
@@ -30,6 +30,7 @@ __all__ = [
     "discover_product_exits",
     "evaluate_outputs",
     "fp64_execution",
+    "parse_exits_mapping",
     "promote_fp64",
     "resolve_device_for_kind",
     "run_dual_oracle",
