@@ -24,7 +24,7 @@
 
 开启 explain 后查看 `action=candidate`。每条都有完整决定属性、分项、预测 ns、适用范围、缺失事实、估算器与机器事实版本、保留或淘汰理由。对普通调用，框架直接按选定配置编译。
 
-## Bench 交换格式与准确度
+## Bench 交换格式与代价模型预测误差
 
 交换格式为 `{"version":3,"compilations":[...],"rows":[...]}`。每项编译记录包含 batch、family、原生 prediction 以及本批普通配置的 default_prediction。由同一物理输入的默认 explain 决定 selected。每行附被测调用的 runtime_identity（编译与候选 ID、产物包 SHA-256、各家族实际选择的结构与实际行号）。框架逐批核对程序、配置、产物及行域；不符的整批进入 excluded。
 
@@ -43,7 +43,7 @@ forced 样本可以保存在 Bench，不参与该结构 winner 的耗时计算�
 | measured_ns、winner | Bench 实测的完整调用时间和每个结构唯一的运行时选中行。 |
 | selected、artifact_sha256 | 编译器选择的结构（同结构的所有行相同）以及实际被测的产物摘要。 |
 
-开发宿主对最终根 IR 使用 `compile_measured` 同时得到原生解释与自描述产物。带 compilation_id 的 measure 把这份产物交给 Bench。绑定器验证根 IR、有效配置与产品指纹，运行时从实际加载的字节及 launcher 读取身份。普通未观察调用继续使用原入口。
+开发宿主对最终根 IR 使用 `compile_measured` 同时得到原生解释与自描述产物（`CIMEAS1` 包头携带 `numerical_permissions`，独立 Bench 通过 `compilerinfra.measured.unpack` 或 `numerical_permissions` 直接读取已解析 IR 的生效数值许可及出处，字段格式见 [候选与产物 ABI](derivation.md#产物包头与生效数值许可-abi)）。带 compilation_id 的 measure 把这份产物交给 Bench。绑定器验证根 IR、有效配置与产品指纹，运行时从实际加载的字节及 launcher 读取身份。普通未观察调用继续使用原入口。
 
 - 成对排序正确率，排除实测平局，预测平局计半分，分母是可比对数。
 - top-k 召回率，用预测与实测前 k 项的交集除以实测前 k 项数。边界同分的结构平分入选权，未预测项也参与实际排名。

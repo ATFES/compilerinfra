@@ -68,6 +68,20 @@ struct Stage {
   BoundaryCheck verifyOutput;
 };
 
+struct ResolvedSemanticReference {
+  std::string id, scope, upstreamConcept, referenceDefault, citation;
+  std::string effective, source, downstreamOption, reason;
+  std::vector<std::string> manualPaths;
+  bool deviates(llvm::StringRef effectiveValue = {}) const {
+    llvm::StringRef val =
+        effectiveValue.empty() ? llvm::StringRef(effective) : effectiveValue;
+    return !referenceDefault.empty() && val != referenceDefault;
+  }
+  llvm::json::Object toJSON(llvm::StringRef effectiveOverride = {},
+                            llvm::StringRef sourceOverride = {},
+                            llvm::StringRef reasonOverride = {}) const;
+};
+
 struct Exit {
   std::string error;
   std::string name;
@@ -76,11 +90,14 @@ struct Exit {
   TerminalPrinter printer;
   BoundaryCheck verifyInput;
   std::map<std::string, std::function<llvm::json::Object()>> dependencies;
+  NumericalOptions numerical;
+  std::map<std::string, ResolvedSemanticReference> semanticReferences;
 };
 
 struct SessionOptions {
   DecisionObserver observeDecision;
   SelectionSink publishSelection;
+  std::function<void(llvm::json::Object)> publishNumericalPermissions;
   std::function<void(llvm::StringRef, llvm::StringRef, bool, bool)>
       observeContribution;
 };

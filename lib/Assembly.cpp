@@ -27,6 +27,31 @@ llvm::StringRef compilerinfra::spelling(ParityStatus status) {
   llvm_unreachable("invalid ParityStatus");
 }
 
+llvm::json::Object ResolvedSemanticReference::toJSON(
+    llvm::StringRef effectiveOverride, llvm::StringRef sourceOverride,
+    llvm::StringRef reasonOverride) const {
+  llvm::StringRef eff =
+      effectiveOverride.empty() ? llvm::StringRef(effective) : effectiveOverride;
+  llvm::StringRef src =
+      sourceOverride.empty() ? llvm::StringRef(source) : sourceOverride;
+  llvm::StringRef rsn =
+      reasonOverride.empty() ? llvm::StringRef(reason) : reasonOverride;
+  Array manual;
+  for (const auto &path : manualPaths)
+    manual.emplace_back(path);
+  return Object{{"manual_paths", std::move(manual)},
+                {"id", id},
+                {"scope", scope},
+                {"concept", upstreamConcept},
+                {"reference_default", referenceDefault},
+                {"citation", citation},
+                {"effective", eff.str()},
+                {"deviation", deviates(eff)},
+                {"source", src.str()},
+                {"downstream_option", downstreamOption},
+                {"reason", rsn.str()}};
+}
+
 llvm::Error TargetProfile::bindSemantic(mlir::Operation *op, llvm::StringRef attribute,
                                         llvm::StringRef reference) const {
   auto entry = semanticDefaults.find(reference.str());
@@ -773,6 +798,7 @@ llvm::Expected<Compiler> Assembly::link(const Object &manifest,
         return owners.count(
             field(*manifest.getObject("units")->getObject(unit), "owner"));
       };
+      t.numerical = profile->numerical;
       Array references;
       for (const auto &[id, ref] : c.semantics) {
         if (!available(id))
@@ -781,14 +807,20 @@ llvm::Expected<Compiler> Assembly::link(const Object &manifest,
         if (!choice)
           continue;
         profile->semanticDefaults.emplace(id, *choice);
-        Array manual;
-        for (const auto &path : ref.manualPaths)
-          manual.emplace_back(path);
-        references.emplace_back(Object{{"manual_paths", std::move(manual)},
-            {"id", id}, {"scope", ref.scope}, {"concept", ref.upstreamConcept},
-            {"reference_default", ref.upstreamDefault}, {"citation", ref.citation},
-            {"effective", choice->value}, {"source", choice->source},
-            {"downstream_option", choice->downstreamOption}, {"reason", choice->reason}});
+        ResolvedSemanticReference resolved{
+            id,
+            ref.scope,
+            ref.upstreamConcept,
+            ref.upstreamDefault,
+            ref.citation,
+            choice->value,
+            choice->source,
+            choice->downstreamOption,
+            choice->reason,
+            ref.manualPaths,
+        };
+        references.emplace_back(resolved.toJSON());
+        t.semanticReferences.emplace(id, std::move(resolved));
       }
       (*status)["semantic_references"] = std::move(references);
       std::map<std::string, detail::DecisionProgram> pending;

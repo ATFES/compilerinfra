@@ -3,8 +3,11 @@
 #include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/Support/raw_ostream.h"
+#include <set>
+#include <tuple>
 
 using namespace compilerinfra;
 using llvm::createStringError;
@@ -60,14 +63,201 @@ private:
 struct Bounds {
   size_t begin, end; // half-open stage interval
 };
+
+bool isStrictSemanticValue(llvm::StringRef value) {
+  return value.empty() || value == "ieee" || value == "ieee,ieee" ||
+         value == "none" || value == "source" || value == "rn" ||
+         value == "off" || value == "highest" || value == "strict" ||
+         value == "unspecified" || value == "undocumented";
+}
+
+struct NumericalPermissionCollector {
+  struct BindingKey {
+    std::string reference, attribute, value, source;
+    bool operator<(const BindingKey &o) const {
+      return std::tie(reference, attribute, value, source) <
+             std::tie(o.reference, o.attribute, o.value, o.source);
+    }
+  };
+  struct BindingInfo {
+    std::string boundary;
+    std::set<std::string> operations;
+    bool hasNonFunctionOp = false;
+  };
+  struct OpPermInfo {
+    std::string boundary;
+    std::set<std::string> operations;
+  };
+
+  std::optional<llvm::DenormalMode> funcDenormal;
+  std::map<BindingKey, BindingInfo> bindings;
+  std::map<std::string, OpPermInfo> opFastMath;
+  std::map<std::string, OpPermInfo> approxFastMath;
+  std::map<std::string, OpPermInfo> opDenormal;
+
+  void observe(llvm::StringRef boundary, ModuleOp module) {
+    using FMF = mlir::arith::FastMathFlags;
+    constexpr FMF approxMask =
+        FMF::afn | FMF::arcp | FMF::nsz | FMF::nnan | FMF::ninf;
+    module.walk([&](mlir::Operation *op) {
+      if (op == module.getOperation())
+        return;
+      bool isFn = llvm::isa<mlir::FunctionOpInterface>(op);
+      std::string opName = op->getName().getStringRef().str();
+      for (llvm::StringRef attrName :
+           {"denormal-fp-math", "ci.denormal_mode"}) {
+        if (auto s = op->getAttrOfType<mlir::StringAttr>(attrName)) {
+          auto parsed = llvm::parseDenormalFPAttribute(s.getValue());
+          if (!parsed.isValid())
+            continue;
+          if (isFn) {
+            if (!funcDenormal || parsed != llvm::DenormalMode::getIEEE())
+              funcDenormal = parsed;
+          } else if (parsed != llvm::DenormalMode::getIEEE()) {
+            auto &entry = opDenormal[parsed.str()];
+            if (entry.boundary.empty())
+              entry.boundary = boundary.str();
+            entry.operations.insert(opName);
+          }
+        }
+      }
+      if (auto dict = op->getAttrOfType<mlir::DictionaryAttr>("ci.semantics")) {
+        for (const auto &named : dict) {
+          auto spec = llvm::dyn_cast<mlir::DictionaryAttr>(named.getValue());
+          if (!spec)
+            continue;
+          auto ref = spec.getAs<mlir::StringAttr>("reference");
+          auto val = spec.getAs<mlir::StringAttr>("value");
+          auto src = spec.getAs<mlir::StringAttr>("source");
+          if (!ref || !val)
+            continue;
+          BindingKey key{ref.getValue().str(), named.getName().str(),
+                         val.getValue().str(),
+                         src ? src.getValue().str() : std::string{}};
+          auto &info = bindings[key];
+          if (info.boundary.empty())
+            info.boundary = boundary.str();
+          info.operations.insert(opName);
+          if (!isFn)
+            info.hasNonFunctionOp = true;
+        }
+      }
+      FMF flags = effectiveFastMath(op, FMF::none);
+      if (flags != FMF::none) {
+        std::string spelled = mlir::arith::stringifyFastMathFlags(flags);
+        auto &allEntry = opFastMath[spelled];
+        if (allEntry.boundary.empty())
+          allEntry.boundary = boundary.str();
+        allEntry.operations.insert(opName);
+        if ((flags & approxMask) != FMF::none) {
+          auto &apEntry = approxFastMath[spelled];
+          if (apEntry.boundary.empty())
+            apEntry.boundary = boundary.str();
+          apEntry.operations.insert(opName);
+        }
+      }
+    });
+  }
+
+  llvm::json::Object toJSON(const Exit &exit) const {
+    using llvm::json::Array;
+    using llvm::json::Object;
+    Array bindingItems, deviationItems, fastMathItems, irPerms;
+    for (const auto &[key, info] : bindings) {
+      Array ops(info.operations);
+      Object item;
+      std::string citation;
+      auto it = exit.semanticReferences.find(key.reference);
+      if (it != exit.semanticReferences.end()) {
+        llvm::StringRef reasonOverride =
+            (key.value != it->second.effective && it->second.reason.empty() &&
+             key.source == "author")
+                ? llvm::StringRef("Explicit author attribute in IR")
+                : llvm::StringRef{};
+        item = it->second.toJSON(key.value, key.source, reasonOverride);
+        citation = it->second.citation;
+      } else {
+        item = Object{{"id", key.reference},
+                      {"scope", ""},
+                      {"concept", ""},
+                      {"reference_default", ""},
+                      {"citation", ""},
+                      {"effective", key.value},
+                      {"deviation", false},
+                      {"source", key.source},
+                      {"downstream_option", key.attribute},
+                      {"reason", ""},
+                      {"manual_paths", Array{}}};
+      }
+      item["attribute"] = key.attribute;
+      item["boundary"] = info.boundary;
+      item["operations"] = Array(ops);
+      bool deviates = item.getBoolean("deviation").value_or(false);
+      if (deviates)
+        deviationItems.push_back(Object(item));
+      if (!isStrictSemanticValue(key.value) &&
+          (info.hasNonFunctionOp ||
+           (deviates &&
+            (key.source == "author" || key.source == "configuration")))) {
+        irPerms.push_back(Object{{"kind", "semantic"},
+                                 {"id", key.reference},
+                                 {"permission", key.attribute + "=" + key.value},
+                                 {"operations", std::move(ops)},
+                                 {"boundary", info.boundary},
+                                 {"source", key.source},
+                                 {"citation", citation}});
+      }
+      bindingItems.push_back(std::move(item));
+    }
+    for (const auto &[spelled, info] : opFastMath) {
+      fastMathItems.push_back(Object{
+          {"flags", spelled},
+          {"operations", Array(info.operations)},
+          {"boundary", info.boundary},
+          {"citation", "LLVM LangRef: Fast-Math Flags"}});
+    }
+    for (const auto &[spelled, info] : approxFastMath) {
+      irPerms.push_back(Object{
+          {"kind", "fastmath"},
+          {"permission", "fastmath<" + spelled + ">"},
+          {"operations", Array(info.operations)},
+          {"boundary", info.boundary},
+          {"source", "ir"},
+          {"citation", "LLVM LangRef: Fast-Math Flags"}});
+    }
+    for (const auto &[mode, info] : opDenormal) {
+      irPerms.push_back(Object{
+          {"kind", "denormal"},
+          {"permission", "denormal-fp-math=" + mode},
+          {"operations", Array(info.operations)},
+          {"boundary", info.boundary},
+          {"source", "ir"},
+          {"citation", "LLVM LangRef: denormal-fp-math (output,input)"}});
+    }
+    return Object{
+        {"exit", exit.name},
+        {"fastmath",
+         mlir::arith::stringifyFastMathFlags(exit.numerical.defaultFastMath)},
+        {"denormal_mode",
+         funcDenormal ? funcDenormal->str()
+                      : exit.numerical.defaultDenormal.str()},
+        {"bindings", std::move(bindingItems)},
+        {"deviations", std::move(deviationItems)},
+        {"operation_fastmath", std::move(fastMathItems)},
+        {"ir_permissions", std::move(irPerms)}};
+  }
+};
 } // namespace
 
 struct Session::Impl {
-  Impl(std::shared_ptr<const Compiler::Definition> definition, const Exit &exit)
-      : definition(std::move(definition)), exit(exit) {}
+  Impl(std::shared_ptr<const Compiler::Definition> definition, const Exit &exit,
+       std::function<void(llvm::json::Object)> publishNumericalPermissions)
+      : definition(std::move(definition)), exit(exit),
+        publishNumericalPermissions(std::move(publishNumericalPermissions)) {}
 
   std::shared_ptr<const Compiler::Definition> definition;
   const Exit &exit;
+  std::function<void(llvm::json::Object)> publishNumericalPermissions;
   std::unique_ptr<mlir::MLIRContext> ownedContext;
   mlir::MLIRContext *context;
   std::vector<ExecutableStage> stages;
@@ -116,6 +306,9 @@ struct Session::Impl {
                                ": module must belong to the session context");
     if (mlir::failed(mlir::verify(module)))
       return createStringError(exit.name + ": invalid input module");
+    std::optional<NumericalPermissionCollector> permCollector;
+    if (publishNumericalPermissions)
+      permCollector.emplace();
     if (bounds.begin) {
       if (auto error = checkBoundary(stages[bounds.begin - 1], module))
         return error;
@@ -123,6 +316,8 @@ struct Session::Impl {
               llvm::ArrayRef(exit.stages).take_front(bounds.begin), module)))
         return createStringError("invalid decision state at checkpoint " +
                                  stages[bounds.begin - 1].spec.name);
+      if (permCollector)
+        permCollector->observe(stages[bounds.begin - 1].spec.name, module);
     } else {
       if ((definition->frontend.verifyInput &&
            mlir::failed(definition->frontend.verifyInput(module))) ||
@@ -130,6 +325,8 @@ struct Session::Impl {
         return createStringError(
             exit.name +
             ": module does not satisfy the frontend input boundary");
+      if (permCollector)
+        permCollector->observe("input", module);
       if (observe)
         if (auto error = observe("input", module))
           return error;
@@ -142,10 +339,14 @@ struct Session::Impl {
                                  stage.spec.name + "'");
       if (auto error = checkBoundary(stage, module))
         return error;
+      if (permCollector)
+        permCollector->observe(stage.spec.name, module);
       if (observe)
         if (auto error = observe(stage.spec.name, module))
           return error;
     }
+    if (permCollector)
+      publishNumericalPermissions(permCollector->toJSON(exit));
     return llvm::Error::success();
   }
 };
@@ -166,7 +367,8 @@ llvm::Expected<std::unique_ptr<Session>>
 Session::create(std::shared_ptr<const Compiler::Definition> definition,
                 const Exit &exit, mlir::MLIRContext *external,
                 const SessionOptions &options) {
-  auto state = std::make_unique<Impl>(std::move(definition), exit);
+  auto state = std::make_unique<Impl>(std::move(definition), exit,
+                                      options.publishNumericalPermissions);
   const Frontend &frontend = state->definition->frontend;
   mlir::DialectRegistry dialects;
   if (frontend.registerDialects)

@@ -227,6 +227,7 @@ static const char *compile(const ci_compiler *c, const char *exit,
               root = inputHash;
   std::string artifactHash, packageHash;
   llvm::json::Array decisions;
+  Object numericalPermissions;
   auto configuration = [&] { return Object(*c->compiler.describe().getObject("configuration")); };
   auto defaultPolicy = [&] {
     auto policy = [](Object config) {
@@ -267,6 +268,7 @@ static const char *compile(const ci_compiler *c, const char *exit,
                                         {"package_sha256", packageHash},
                                         {"identity", Object{{"compilation_id", id}, {"compiler_candidate", c->id},
                                                            {"artifact_sha256", artifactHash}, {"decisions", std::move(decisions)}}},
+                                        {"numerical_permissions", std::move(numericalPermissions)},
                                         {"product_default", defaultPolicy()}, {"configuration", configuration()},
                                         {"fingerprint", *c->manifest->get("fingerprint")},
                                         {"events", std::move(log)}}));
@@ -325,6 +327,10 @@ static const char *compile(const ci_compiler *c, const char *exit,
     opts.publishSelection = [&](llvm::StringRef family, llvm::StringRef structure) {
       decisions.push_back(Object{{"family",family.str()},{"structure",structure.str()}});
     };
+  if (package || receipt || trace)
+    opts.publishNumericalPermissions = [&](Object perms) {
+      numericalPermissions = std::move(perms);
+    };
   auto session = c->compiler.open(exit, opts);
   if (!session)
     return finish(error(session.takeError()));
@@ -339,12 +345,17 @@ static const char *compile(const ci_compiler *c, const char *exit,
       range, text ? IRFormat::Assembly : IRFormat::Bytecode);
   if (!bytes)
     return finish(error(bytes.takeError()));
-  if (receipt) *receipt = copy(serialize(Object{{"compilation_id", id}, {"compiler_candidate", c->id},
-                                                {"decisions", llvm::json::Array(decisions)}}));
+  if (receipt)
+    *receipt = copy(serialize(Object{
+        {"compilation_id", id},
+        {"compiler_candidate", c->id},
+        {"decisions", llvm::json::Array(decisions)},
+        {"numerical_permissions", Object(numericalPermissions)}}));
   if (trace && !through) artifactHash=hash(bytes->data(),bytes->size());
   if (package && !through) {
     auto header = serialize(Object{{"compilation_id", id}, {"compiler_candidate", c->id},
         {"artifact_sha256", artifactHash}, {"decisions", llvm::json::Array(decisions)},
+        {"numerical_permissions", Object(numericalPermissions)},
         {"root_sha256", root}, {"exit", exit}, {"configuration", configuration()},
         {"fingerprint", *c->manifest->get("fingerprint")}});
     auto contents = std::string("CIMEAS1\n") + llvm::utostr(header.size()) + "\n" + header;

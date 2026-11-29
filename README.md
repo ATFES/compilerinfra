@@ -23,7 +23,7 @@ compilerinfra-dev actions
 
 The native SDK exports `CompilerInfra::Core` for compilation units and `CompilerInfra::Runtime` for ABI consumers. The Python runtime package can be installed independently with `pip install ./python`. Install a product outside its source tree. Point the JIT at the installed product library.
 
-To build a product, run its package installation in the same environment. [IntentDSL’s complete source-to-device example](https://github.com/Tianchen-ai/Intent#build-from-source) uses this SDK, then checks a user-defined kernel against Torch and measures it with Intent-Bench.
+To build a product, run its package installation in the same environment. [IntentDSL’s complete source-to-device example](https://github.com/Tianchen-ai/Intent#build-from-source) uses this SDK, then checks a user-defined kernel against Torch and measures it with Intent-Bench. When a compiled output differs from a reference, inspect resolved permissions first and run the Bench numerical criteria rather than requiring bit-exact floats; see [Intent’s judgment steps](https://github.com/Tianchen-ai/Intent/blob/main/doc/manual.zh.md#结果和参照不同时怎么判断) and [Bench skeleton](doc/bench.md).
 
 Use `compilerinfra-dev actions` to discover scaffold actions before creating a product. Pass `--workspace`, `--library`, and `--output-dir` to work on an installed product. A CLI process with no positional action accepts JSON lines and retains its candidates until EOF. MCP (`compilerinfra-agent`) exposes the same catalog.
 

@@ -26,8 +26,9 @@ class Catalog:
             view: str | None = None,
             exit: str | None = None,
             records: str | None = None,
+            compilation_id: str | None = None,
         ):
-            """Inspect the installed compiler, or read-only 'parity' / 'readiness' views."""
+            """Inspect the installed compiler, resolved IR numerical permissions, or 'parity' / 'readiness' views."""
             if view == "parity":
                 return inspection.build_parity_report(
                     scope, compiler=compiler, exit_filter=exit, records=records
@@ -38,11 +39,16 @@ class Catalog:
                 )
             if view is not None:
                 raise ValueError(f"unknown inspect view {view!r}; expected 'parity' or 'readiness'")
-            return dict(
+            out = dict(
                 layout(compiler),
                 source_locations=scope.source_locations(compiler),
                 **self.plugins(compiler),
             )
+            if compilation_id is not None:
+                obs = scope.observations[compilation_id]
+                report = obs[0] if isinstance(obs, tuple) else obs
+                out["numerical_permissions"] = report.get("numerical_permissions")
+            return out
 
         def inspect_parity(
             compiler: str = "base",
@@ -59,7 +65,7 @@ class Catalog:
             exit: str | None = None,
             records: str | None = None,
         ):
-            """Read-only per-exit readiness summary: v0.5 coverage, calibration, holdout accuracy and provenance."""
+            """Read-only per-exit readiness summary: v0.5 coverage, calibration, holdout cost-model prediction error and provenance."""
             return inspection.build_readiness_report(
                 scope, compiler=compiler, exit_filter=exit, records=records
             )
@@ -165,7 +171,7 @@ class Catalog:
             return scope.values[key].worker.call("skill", key, name=name)
 
         def model_accuracy(records: str, k: int = 1):
-            """Compare structural predictions to Bench measurements, separated by data split."""
+            """Evaluate cost-model latency prediction error and ranking against Bench measurements, separated by data split."""
             import json
             from compilerinfra.performance import accuracy
 

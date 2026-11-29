@@ -8,6 +8,16 @@ compile 返回 compilation_id。explain(compilation_id) 返回该次编译的候
 
 普通 Python JIT 只返回产物并更新 last_compilation_id。显式传 explain=True 或通过 development 宿主编译时才采集变换前后指纹，并可用 explain(id) 回查。跨句柄恢复检查点时传 root_sha256；当前句柄能唯一识别检查点来源时自动沿用原根 IR 哈希。driver 默认向标准错误写入编译 ID，标准输出保留给产物；--explain 输出包含该 ID 的完整观察记录。
 
+## 产物包头与生效数值许可 ABI
+
+`ci_compile_measured` 发射自描述包 `CIMEAS1\n<header_bytes>\n<header_json><artifact>`，独立评测端无需导入产品即可通过 `compilerinfra.measured.unpack(raw)` 或 `compilerinfra.measured.numerical_permissions(raw)` 读取；`ci_compile_runtime` 的运行回执与 `ci_compile_trace` 的观察报告携带同名字段 `numerical_permissions`，与 `inspect` / `inspect-readiness` 显示偏离使用同一 C++ 解析源（从编译会话各已校验边界的 IR 读取 `ci.semantics`、操作级 `fastmath` 与作用域 `denormal-fp-math`）：
+
+- `exit`：出口名称；`fastmath`：目标默认 `FastMathFlags`；`denormal_mode`：函数或目标生效的 `DenormalMode`（`output,input`）。
+- `bindings`：已解析 IR 中实际绑定的 `ci.semantics` 列表，每项含 `id`、`attribute`、`boundary`、`operations`、`scope`、`concept`、`reference_default`、`effective`、`deviation`（`bool`）、`source`、`downstream_option`、`reason`、`citation`。
+- `deviations`：`bindings` 中 `deviation == true`（`reference_default` 非空且 `effective != reference_default`）的子集。
+- `operation_fastmath`：IR 操作上非 `none` 的 `FastMathFlags` 汇总（`flags`、`operations`、`boundary`、`citation`）。
+- `ir_permissions`：IR 中实际生效的近似或放宽许可列表，每项含 `kind`（`fastmath` | `denormal` | `semantic`）、`permission`、`operations`、`boundary`、`source`、`citation`（`semantic` 另带 `id`）。
+
 adopt 在产品工作树的锁内核对基线指纹及源码差异，将源码与有效配置写回，重新构建并安装到公共位置，再打开基线。下一次普通 JIT 打开该库即使用新默认配置。构建或激活失败会撤销此次写回。源仓的提交由维护者决定。discard 释放候选，在同一构建的最后一个句柄释放后清理临时文件。
 
 从 0.3.4 起，成功采用候选时，产品安装目录保存上一份安装及此次源码改动的反向补丁。开发宿主的 `revert` 动作恢复这份源码和已编译的安装。每次采用保留一步撤回机会，跨开发会话有效。已有句柄继续使用打开时的编译器。

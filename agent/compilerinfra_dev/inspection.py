@@ -272,6 +272,72 @@ def build_parity_report(
     }
 
 
+def _observed_permissions_by_exit(
+    observations,
+    target_candidate_key: str,
+    target_desc: dict[str, Any],
+    records_doc: dict[str, Any] | None = None,
+    *,
+    is_base_candidate: bool = False,
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Collect resolved IR numerical_permissions emitted in compilation receipts/observations."""
+    by_exit: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
+        lambda: {"bindings": [], "deviations": [], "ir_permissions": []}
+    )
+    seen: dict[tuple[str, str], set[str]] = defaultdict(set)
+    target_fp = target_desc.get("fingerprint")
+
+    def ingest(report: dict[str, Any]) -> None:
+        if report.get("error"):
+            return
+        perms = report.get("numerical_permissions")
+        ex = (perms or {}).get("exit") or report.get("exit")
+        if not ex or not isinstance(perms, dict):
+            return
+        slot = by_exit[ex]
+        for field in ("bindings", "deviations", "ir_permissions"):
+            for item in perms.get(field) or ():
+                if not isinstance(item, dict):
+                    continue
+                sig = json.dumps(item, sort_keys=True)
+                if sig not in seen[(ex, field)]:
+                    seen[(ex, field)].add(sig)
+                    slot[field].append(item)
+
+    for entry in (observations or {}).values():
+        report = entry[0] if isinstance(entry, tuple) else entry
+        obs_desc = entry[1] if isinstance(entry, tuple) and len(entry) > 1 and isinstance(entry[1], dict) else None
+        if not isinstance(report, dict):
+            continue
+        obs_cand = report.get("scope_candidate")
+        if obs_cand is not None:
+            if obs_cand != target_candidate_key:
+                continue
+        elif obs_desc is not None and obs_desc.get("fingerprint") != target_fp:
+            continue
+        elif "fingerprint" in report and target_fp is not None and report["fingerprint"] != target_fp:
+            continue
+        ingest(report)
+
+    if isinstance(records_doc, dict):
+        for comp in records_doc.get("compilations", []):
+            if not isinstance(comp, dict):
+                continue
+            for field in ("default_prediction", "prediction"):
+                rep = comp.get(field)
+                if not isinstance(rep, dict):
+                    continue
+                if target_fp is not None and rep.get("fingerprint") != target_fp:
+                    continue
+                if is_base_candidate or target_candidate_key == "base":
+                    if rep.get("product_default") is not True:
+                        continue
+                elif rep.get("candidate") not in (target_candidate_key, None):
+                    continue
+                ingest(rep)
+    return by_exit
+
+
 def build_readiness_report(
     scope,
     compiler: str = "base",
@@ -292,11 +358,11 @@ def build_readiness_report(
             raise ValueError(f"unknown exit {ex!r}")
 
     raw_records = None
-    global_accuracy = None
-    per_exit_accuracy: dict[str, Any] = {}
+    global_prediction_error = None
+    per_exit_prediction_error: dict[str, Any] = {}
     if records:
         raw_records = json.loads(Path(records).read_text(encoding="utf-8"))
-        global_accuracy = accuracy(raw_records)
+        global_prediction_error = accuracy(raw_records)
         comps = raw_records.get("compilations", [])
         rows = raw_records.get("rows", [])
         batches_by_exit: dict[str, set[str]] = defaultdict(set)
@@ -312,9 +378,16 @@ def build_readiness_report(
                     "compilations": [c for c in comps if c["batch"] in bset],
                     "rows": [r for r in rows if r["batch"] in bset],
                 }
-                per_exit_accuracy[ex] = accuracy(sub_doc)
+                per_exit_prediction_error[ex] = accuracy(sub_doc)
 
     observed_winners = _observed_hits_by_exit_candidate_arch(
+        scope.observations,
+        key,
+        desc,
+        raw_records,
+        is_base_candidate=(key == scope.base_key),
+    )
+    observed_permissions = _observed_permissions_by_exit(
         scope.observations,
         key,
         desc,
@@ -408,15 +481,15 @@ def build_readiness_report(
                         }
                     )
 
-        acc_entry = per_exit_accuracy.get(ex)
+        pred_entry = per_exit_prediction_error.get(ex)
         holdout_summary = (
             {
                 "status": "measured",
-                "holdout": acc_entry["holdout"],
-                "calibration": acc_entry["calibration"],
-                "excluded": acc_entry["excluded"],
+                "holdout": pred_entry["holdout"],
+                "calibration": pred_entry["calibration"],
+                "excluded": pred_entry["excluded"],
             }
-            if acc_entry is not None
+            if pred_entry is not None
             else {"status": "unmeasured", "holdout": None, "excluded": []}
         )
 
@@ -426,7 +499,7 @@ def build_readiness_report(
         if not cal_profile:
             missing.append("no_active_calibration_profile")
         if holdout_summary["status"] == "unmeasured":
-            missing.append("holdout_accuracy_unmeasured")
+            missing.append("holdout_cost_prediction_unmeasured")
         elif not (holdout_summary["holdout"] or {}).get("batches"):
             missing.append("no_holdout_split_batches")
         if not revert_info.get("verified"):
@@ -439,8 +512,9 @@ def build_readiness_report(
             missing.append(f"parity_todo:{len(todo_caps)}")
 
         refs = ex_meta.get("semantic_references", [])
-        deviations = [r for r in refs if r["reference_default"] and
-                      r["effective"] != r["reference_default"]]
+        obs_perms = observed_permissions.get(ex, {})
+        active_refs = obs_perms.get("bindings") or refs
+        deviations = [r for r in active_refs if r.get("deviation")]
         exit_reports[ex] = {
             "semantics": {
                 "references": refs,
@@ -448,8 +522,11 @@ def build_readiness_report(
                 "manual_paths": sorted({path for r in refs for path in r.get("manual_paths", [])}),
                 "unmapped": [r["id"] for r in refs if not r["concept"]],
                 "deviations": [r["id"] for r in deviations],
-                "missing_reason": [r["id"] for r in refs if not r["reason"] and
-                                   (r in deviations or not r["concept"])],
+                "observed_bindings": obs_perms.get("bindings", []),
+                "observed_deviations": obs_perms.get("deviations", []),
+                "observed_ir_permissions": obs_perms.get("ir_permissions", []),
+                "missing_reason": [r["id"] for r in active_refs if not r["reason"] and
+                                   (r.get("deviation") or not r["concept"])],
             },
             "valid": ex_meta.get("valid", False),
             "reuse": ex_meta.get("reuse", "vendor"),
@@ -472,7 +549,7 @@ def build_readiness_report(
                 "fact_count": len(cal_doc.get("facts", {})) if cal_doc else 0,
                 "provenance": cal_sources,
             },
-            "model_accuracy": holdout_summary,
+            "cost_model_prediction_error": holdout_summary,
             "missing": missing,
         }
 
@@ -483,6 +560,6 @@ def build_readiness_report(
             "installed_fingerprint": installed_fp,
             "revert": revert_info,
         },
-        "global_model_accuracy": global_accuracy,
+        "global_cost_model_prediction_error": global_prediction_error,
         "exits": exit_reports,
     }
