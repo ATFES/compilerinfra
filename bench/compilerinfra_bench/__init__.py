@@ -14,6 +14,7 @@ from .numerics import (
     seed_sentinel,
     summarize_size_scaling,
 )
+from .registry import SuiteRegistry, WorkloadDeclaration
 
 __version__ = "0.6.0"
 
@@ -22,7 +23,9 @@ __all__ = [
     "IndexLookupSpec",
     "ProbeSpec",
     "SentinelGuard",
+    "SuiteRegistry",
     "ToleranceOverride",
+    "WorkloadDeclaration",
     "assert_verdict",
     "discover_product_exits",
     "evaluate_outputs",
