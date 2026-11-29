@@ -199,6 +199,8 @@ def tree(root, complete=True, extension_roots=None):
                 raise ValueError(f"{key}: expected unique exit and ordered boundaries")
             for boundary in e["boundaries"]:
                 name(boundary)
+            if "device_kind" in e:
+                name(e["device_kind"])
             exits[key] = dict(e, unit=unit(prefix + path, package, path, path, []))
         for key in decl.get("runtimes", []):
             name(key)

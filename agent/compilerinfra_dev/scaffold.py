@@ -136,6 +136,7 @@ def add_exit(
     at: str,
     description: str,
     boundaries: list[str] | None = None,
+    device_kind: str = "cpu",
 ):
     """Attach an exit with a minimal terminal printer."""
     boundaries = (
@@ -158,7 +159,11 @@ def add_exit(
         directory,
         "exits",
         dict(
-            name=identifier(name), at=at, description=description, boundaries=boundaries
+            name=identifier(name),
+            at=at,
+            device_kind=identifier(device_kind),
+            description=description,
+            boundaries=boundaries,
         ),
         f"exits/{name}",
         "emit/Exit.cpp",
