@@ -15,3 +15,6 @@ __pycache__/
 
 /python/build/
 /python/*.egg-info/
+
+/bench/build/
+/bench/*.egg-info/

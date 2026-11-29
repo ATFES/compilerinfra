@@ -1,0 +1,35 @@
+# 独立评测骨架（`compilerinfra-bench`）
+
+核心仓提供领域无关的独立评测底座 `bench/`（安装包 `compilerinfra-bench`），具体评测集保留在产品各自的独立 Bench 仓（如 `Intent-Bench`、`triton-weft-bench`）。
+
+## 1. 仓库边界
+
+| 归属 | 承载内容 |
+|---|---|
+| `compilerinfra`（`cmake/`、`python/compilerinfra/`） | `CIMEAS1` 自描述产物包与已解析 IR 生效数值许可头、`timed_receipt` 回执封签、`check_protocol` 协议核对、结构代价模型准确度计分。保持零第三方依赖。 |
+| `compilerinfra/bench/`（`compilerinfra-bench`） | 通用评测机制：`PreparedCall` 与结果/计分板 schema（含默认档与同语义对比行）、环境与本机/SSH 传输及设备 `flock`、设备计时插件与校准微基准计时器、冷热阶段拆分与 IQR 倍率区间判定、数值正确性判据（双参照、硬检查与哨兵、RMS 缩放 `assert_close`、Dynamo `same()` k 倍规则、探针、带理由覆盖、按索引回查原值原语）、`SuiteRegistry` 与 `ReferenceProvider` 协议。零依赖任何产品包；`torch` 等设备框架按需延迟导入。 |
+| 产品 Bench 套件（如 `Intent-Bench`） | 具体 workload 与输入构造、数学 oracle、成熟库绑定（ATen/GGML/CNNL/CUB 等）与不透明 `ReferenceProvider` tag 词表、算子输出规范化（如 MoE 并列块排序）、带出处理由的 `ToleranceOverride`、产品的公开 JIT/产物绑定器。 |
+| 产品出口（`exits/<exit>/`） | 校准微核源码及 `capabilities/<profile>.calibration.json` 机器参数；微核由骨架的校准计时 harness 驱动。 |
+
+dtype 精度特性（含 FP32/FP16/BF16/FP64 及 E4M3FN/E5M2 等低精度浮点格式表）属于通用数值知识，归骨架维护；按算子名分支的特判禁止进入骨架。
+
+## 2. 登记与 MCP 查询
+
+- 套件通过纯声明式 `SuiteRegistry` 登记 workload 元数据、源码位置（`file:line`）、参测标签与容差覆盖，登记期禁止导入设备 SDK 或触发编译。
+- `compilerinfra-agent` 读取产品 `product.json` 的 `bench` 字段，提供只读 `bench-list` 与 `bench-describe`，并与产品已安装的 `layout["exits"]` 及设备类别联表，返回 workload 登记位置、可达出口、适用设备与同设备参照。
+
+## 3. 单点生长规则
+
+禁止新增 `group8` 等按批次、里程碑或版本代际命名的文件；套件目录一律按稳定领域划分。四类扩展各自只改一处：
+
+1. **新增出口**：只在产品仓 `exits/<exit>/` 登记并声明 `device_kind`；套件经产品公开接口动态枚举出口，不维护静态出口元组。
+2. **新增设备**：只在骨架 `compilerinfra/bench/` 的设备表登记一处 `DeviceAdapter`（互斥锁键、缓存冲刷、流同步、硬件计时器）。
+3. **新增参照实现**：只在套件 `providers/<lib>.py` 登记一处 `ReferenceProvider`；匹配所用的操作 tag 对骨架保持为不透明字符串，词表归套件。
+4. **新增 workload**：只在套件对应领域模块登记一处 `WorkloadSpec`（含输入、oracle 与必要的带理由覆盖）。
+
+## 4. 独立性与演进纪律
+
+- **公开契约边界**：`compilerinfra-bench` 与产品套件均不得导入产品私有编译模块（如 `levels.*`、`exits.*`）；套件只调用产品公开入口（如 `intentdsl.jit`）或经 `compilerinfra.measured.unpack` 读取 `CIMEAS1` 产物字节及包头中的生效数值许可。该约束并入既有检查，不另建测试矩阵。
+- **无旁路迁移**：每次向骨架迁移一个机制，必须在同一步内完成“实现骨架机制、切换真实调用者、删除旧实现”。不预建无真实调用者的空模块，不保留兼容重导出层或旧名别名。对外仅保持 CLI、环境配置、workload/case 标识与结果 schema 稳定。
+- **安装路径**：`compilerinfra-bench` 随公开仓 `Tianchen-ai/compilerinfra` 的 `bench/` 子目录发布，与 `compilerinfra` SDK 同版本演进；在源码环境中执行 `python -m pip install ./compilerinfra/bench`（独立安装亦可直接指定公开 Git 仓库 `#subdirectory=bench`），无需非公开资产。
+- **日常验证**：每步迁移以既有套件流程验证（数值结论一致、计时处于噪声带内），并在全新虚拟环境中按公开 README 完整安装复跑。
