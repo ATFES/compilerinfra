@@ -209,20 +209,31 @@ def _ml_dtype_name(dt: np.dtype) -> str:
 def _decode_leaf(value: Any) -> _DecodedLeaf:
     torch = sys.modules.get("torch")
     if torch is not None and isinstance(value, torch.Tensor):
+        if value.is_complex() or getattr(value, "is_quantized", False):
+            raise TypeError(f"unsupported torch.Tensor dtype {value.dtype} for numerical verification")
         t = value.detach().cpu().contiguous()
         dtype_name = str(t.dtype).removeprefix("torch.")
         shape = tuple(int(d) for d in t.shape)
         width = t.element_size()
-        bit_dtype = {1: torch.uint8, 2: torch.uint16, 4: torch.uint32, 8: torch.uint64}[width]
-        bits = t.view(bit_dtype).numpy().copy()
+        int_views = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+        if width not in int_views:
+            raise TypeError(
+                f"unsupported torch.Tensor dtype {t.dtype} (element_size={width}) for numerical verification"
+            )
+        bits = t.view(int_views[width]).numpy().view(f"u{width}").reshape(shape).copy()
         if t.dtype == torch.bool:
             return _DecodedLeaf("bool", "bool", shape, t.numpy().copy(), bits)
         if t.is_floating_point():
+            if dtype_name not in DTYPE_TOLERANCES:
+                raise TypeError(f"unsupported floating-point dtype {t.dtype} for numerical verification")
             return _DecodedLeaf(dtype_name, "float", shape, t.to(torch.float64).numpy().copy(), bits)
-        if dtype_name.startswith("uint"):
-            u64 = t.to(torch.int64).numpy().view(np.uint64).copy() if width == 8 else t.to(torch.int64).numpy().astype(np.uint64)
+        if dtype_name in {"uint8", "uint16", "uint32", "uint64"}:
+            u64 = bits.copy() if width == 8 else bits.astype(np.uint64)
             return _DecodedLeaf(dtype_name, "uint", shape, u64, bits)
-        return _DecodedLeaf(dtype_name, "int", shape, t.to(torch.int64).numpy().copy(), bits)
+        if dtype_name in {"int8", "int16", "int32", "int64"}:
+            i64 = bits.view(f"i{width}").astype(np.int64, copy=True)
+            return _DecodedLeaf(dtype_name, "int", shape, i64, bits)
+        raise TypeError(f"unsupported torch.Tensor dtype {t.dtype} for numerical verification")
 
     if isinstance(value, (bool, np.bool_)):
         arr = np.asarray(value, dtype=np.bool_)
@@ -238,6 +249,8 @@ def _decode_leaf(value: Any) -> _DecodedLeaf:
     if isinstance(value, (float, np.floating)):
         arr = np.asarray(value)
         name = _ml_dtype_name(arr.dtype)
+        if name not in DTYPE_TOLERANCES:
+            raise TypeError(f"unsupported floating-point dtype {arr.dtype!r} for numerical verification")
         width = arr.dtype.itemsize
         bits = np.ascontiguousarray(arr).view(f"u{width}").copy()
         return _DecodedLeaf(name, "float", (), arr.astype(np.float64), bits)
@@ -247,15 +260,31 @@ def _decode_leaf(value: Any) -> _DecodedLeaf:
         name = _ml_dtype_name(arr.dtype)
         shape = tuple(int(d) for d in arr.shape)
         width = arr.dtype.itemsize
+        if width not in (1, 2, 4, 8) or arr.dtype.kind in {"c", "O", "S", "U", "M", "m"}:
+            raise TypeError(f"unsupported numpy array dtype {arr.dtype!r} for numerical verification")
         bits = arr.view(f"u{width}").reshape(shape).copy()
         if arr.dtype == np.bool_:
             return _DecodedLeaf("bool", "bool", shape, arr.copy(), bits)
         if arr.dtype.kind == "f" or name in DTYPE_TOLERANCES:
+            if name not in DTYPE_TOLERANCES:
+                raise TypeError(f"unsupported floating-point dtype {arr.dtype!r} for numerical verification")
             if name in {"bfloat16", "float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "float8_e5m2fnuz"}:
                 if arr.dtype.kind == "V" or arr.dtype == np.uint16 or arr.dtype == np.uint8:
                     import torch as th
-                    t_dt = getattr(th, name)
-                    f64 = th.from_numpy(bits).view(t_dt).to(th.float64).numpy().copy()
+
+                    t_dt = getattr(th, name, None)
+                    if isinstance(t_dt, th.dtype):
+                        f64 = th.from_numpy(bits).view(t_dt).to(th.float64).numpy().copy()
+                    else:
+                        try:
+                            import ml_dtypes
+
+                            ml_dt = np.dtype(getattr(ml_dtypes, name))
+                        except (ImportError, AttributeError) as exc:
+                            raise TypeError(
+                                f"dtype {name!r} is not supported by installed torch ({th.__version__}) or ml_dtypes"
+                            ) from exc
+                        f64 = bits.view(ml_dt).astype(np.float64)
                 else:
                     f64 = arr.astype(np.float64)
             else:
@@ -265,6 +294,7 @@ def _decode_leaf(value: Any) -> _DecodedLeaf:
             return _DecodedLeaf(name, "uint", shape, arr.astype(np.uint64), bits)
         if arr.dtype.kind == "i":
             return _DecodedLeaf(name, "int", shape, arr.astype(np.int64), bits)
+        raise TypeError(f"unsupported numpy array dtype {arr.dtype!r} for numerical verification")
 
     raise TypeError(f"unsupported output leaf type: {type(value).__name__}")
 
@@ -279,13 +309,18 @@ def _round_fp64_to_dtype(fp64_values: np.ndarray, dtype_name: str) -> np.ndarray
             return fp64_values.astype(np.float16).astype(np.float64)
     import torch
 
-    if hasattr(torch, dtype_name):
-        t_dt = getattr(torch, dtype_name)
+    t_dt = getattr(torch, dtype_name, None)
+    if isinstance(t_dt, torch.dtype):
         t64 = torch.from_numpy(np.ascontiguousarray(fp64_values, dtype=np.float64))
         return t64.to(t_dt).to(torch.float64).numpy()
-    import ml_dtypes
+    try:
+        import ml_dtypes
 
-    ml_dt = np.dtype(getattr(ml_dtypes, dtype_name))
+        ml_dt = np.dtype(getattr(ml_dtypes, dtype_name))
+    except (ImportError, AttributeError) as exc:
+        raise TypeError(
+            f"dtype {dtype_name!r} is not supported by installed torch ({torch.__version__}) or ml_dtypes"
+        ) from exc
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         return fp64_values.astype(ml_dt).astype(np.float64)
 
@@ -414,20 +449,31 @@ class SentinelGuard:
     def allocate_torch(self, shape: Sequence[int], dtype_name: str, device: Any, *, label: str = "output") -> Any:
         import torch
 
-        t_map = {
-            "f16": torch.float16,
-            "bf16": torch.bfloat16,
-            "f32": torch.float32,
-            "f64": torch.float64,
-            "f8e4m3fn": torch.float8_e4m3fn,
-            "i8": torch.int8,
-            "u8": torch.uint8,
-            "i16": torch.int16,
-            "i32": torch.int32,
-            "i64": torch.int64,
-            "bool": torch.bool,
+        t_names = {
+            "f16": "float16",
+            "bf16": "bfloat16",
+            "f32": "float32",
+            "f64": "float64",
+            "f8e4m3fn": "float8_e4m3fn",
+            "f8e4m3fnuz": "float8_e4m3fnuz",
+            "f8e5m2": "float8_e5m2",
+            "f8e5m2fnuz": "float8_e5m2fnuz",
+            "i8": "int8",
+            "u8": "uint8",
+            "i16": "int16",
+            "u16": "uint16",
+            "i32": "int32",
+            "u32": "uint32",
+            "i64": "int64",
+            "u64": "uint64",
+            "bool": "bool",
         }
-        dtype = t_map.get(dtype_name) or getattr(torch, dtype_name)
+        attr = t_names.get(dtype_name, dtype_name)
+        dtype = getattr(torch, attr, None)
+        if not isinstance(dtype, torch.dtype):
+            raise TypeError(
+                f"SentinelGuard.allocate_torch: dtype {dtype_name!r} (torch.{attr}) is not supported by torch {torch.__version__}"
+            )
         width = torch.empty((), dtype=dtype).element_size()
         numel = math.prod(shape)
         guard_elems = max(1, self.GUARD_BYTES // width)
@@ -718,7 +764,10 @@ def _evaluate_exact_leaf(
     act = actual.values
     ref = reference.values
     if override is not None and actual.kind in ("int", "uint"):
-        diff = np.abs(act.astype(np.int64) - ref.astype(np.int64))
+        if actual.kind == "uint":
+            diff = np.where(act >= ref, act - ref, ref - act)
+        else:
+            diff = np.abs(act.astype(np.int64) - ref.astype(np.int64))
         max_abs = int(diff.max()) if diff.size else 0
         limit = int(override.atol)
         if max_abs <= limit:
@@ -1370,7 +1419,6 @@ def fp64_execution():
         torch.Tensor.split,
         torch.Tensor.chunk,
         torch.Tensor.flatten,
-        torch.Tensor.unflatten,
         torch.Tensor.repeat_interleave,
         torch.Tensor.expand,
         torch.Tensor.narrow,
@@ -1386,6 +1434,9 @@ def fp64_execution():
         torch.isfinite,
         torch.signbit,
     }
+    if hasattr(torch.Tensor, "unflatten"):
+        no_upcast_ops.add(torch.Tensor.unflatten)
+    sdpa_fn = getattr(torch.nn.functional, "scaled_dot_product_attention", None)
 
     class _Fp64Mode(TorchFunctionMode):
         def __torch_function__(self, func, types, args=(), kwargs=None):
@@ -1537,7 +1588,7 @@ def fp64_execution():
                         shadow_view[idx] = val64
                 return func(*args, **kwargs)
 
-            if func is torch.nn.functional.scaled_dot_product_attention:
+            if sdpa_fn is not None and func is sdpa_fn:
                 up_args = tuple(
                     a.to(torch.float64) if isinstance(a, torch.Tensor) and a.is_floating_point() else a
                     for a in args
