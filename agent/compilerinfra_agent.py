@@ -10,7 +10,13 @@ from compilerinfra_dev.scope import Scope
 
 
 def options():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=(
+            "Common one-shot actions: doctor, bench-list, bench-describe <workload>, "
+            "compile, inspect readiness, inspect parity, derive, compare, explain, impact."
+        ),
+    )
     parser.add_argument("--library", type=Path)
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     parser.add_argument("--output-dir", type=Path)
@@ -21,6 +27,26 @@ def options():
     parser.add_argument("arguments", nargs="?", default="{}")
     parser.add_argument("extra_arguments", nargs="?")
     return parser.parse_args()
+
+
+def _parse_cli_arguments(raw_args: str, schema: dict | None, action_name: str):
+    props = (schema or {}).get("properties") or {}
+    req = [k for k in ((schema or {}).get("required") or ()) if k in props]
+    try:
+        parsed = json.loads(raw_args)
+    except json.JSONDecodeError as exc:
+        if len(req) == 1 and props[req[0]].get("type") == "string":
+            return {req[0]: raw_args}
+        str_props = [k for k, v in props.items() if v.get("type") == "string"]
+        if len(props) == 1 and len(str_props) == 1:
+            return {str_props[0]: raw_args}
+        expected = ", ".join(props.keys()) or "{}"
+        raise ValueError(
+            f"action {action_name!r} expects a JSON object (fields: {expected}); got {raw_args!r}"
+        ) from exc
+    if isinstance(parsed, str) and len(req) == 1 and props[req[0]].get("type") == "string":
+        return {req[0]: parsed}
+    return parsed
 
 
 async def host(mcp):
@@ -45,7 +71,8 @@ async def host(mcp):
             if act_name == "inspect" and raw_args in ("parity", "readiness"):
                 act_name = f"inspect-{raw_args}"
                 raw_args = opts.extra_arguments or "{}"
-            value = await invoke(act_name, json.loads(raw_args))
+            schema = catalog.schemas().get(act_name, {}).get("parameters")
+            value = await invoke(act_name, _parse_cli_arguments(raw_args, schema, act_name))
             print(
                 value
                 if isinstance(value, str)
