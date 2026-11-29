@@ -1,0 +1,321 @@
+"""CPU device timing adapter: C ABI NativeSequence, 64 MiB cache flush, and monotonic timers."""
+
+from __future__ import annotations
+
+import ctypes as ct
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+from typing import Any, Callable
+
+import numpy as np
+
+from . import DeviceAdapter, _UNSET
+
+
+def sample_native_call(
+    run: Callable[[], float],
+    settings: Any,
+    restore: Callable[[], None],
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> list[float]:
+    if metadata is not None:
+        metadata["cache_policy"] = "flush_cpu_64m" if settings.cache == "flush" else "warm"
+    cache = np.empty(64 * 1024 * 1024, dtype=np.uint8) if settings.cache == "flush" else None
+    for _ in range(settings.warmup):
+        restore()
+        run()
+    values = []
+    for _ in range(settings.samples):
+        restore()
+        if cache is not None:
+            cache.fill(0)
+        values.append(run())
+    return values
+
+
+def sample_timer(
+    timer: Any,
+    settings: Any,
+    restore: Callable[[], None],
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> list[float]:
+    return sample_native_call(timer.run, settings, restore, metadata=metadata)
+
+
+def _ctype_name(value: Any) -> str:
+    names = {
+        ct.c_void_p: "void*",
+        ct.c_bool: "bool",
+        ct.c_float: "float",
+        ct.c_double: "double",
+        ct.c_int8: "int8_t",
+        ct.c_uint8: "uint8_t",
+        ct.c_int16: "int16_t",
+        ct.c_uint16: "uint16_t",
+        ct.c_int32: "int32_t",
+        ct.c_uint32: "uint32_t",
+        ct.c_int64: "int64_t",
+        ct.c_uint64: "uint64_t",
+    }
+    if value not in names:
+        raise TypeError(f"unsupported native sequence ABI type: {value}")
+    return names[value]
+
+
+class _Call(ct.Structure):
+    _fields_ = [
+        ("function", ct.c_void_p),
+        ("arguments", ct.POINTER(ct.c_void_p)),
+        ("signature", ct.c_size_t),
+        ("fill", ct.c_size_t),
+    ]
+
+
+class _Fill(ct.Structure):
+    _fields_ = [
+        ("data", ct.c_void_p),
+        ("count", ct.c_size_t),
+        ("width", ct.c_size_t),
+        ("value", ct.c_ubyte * 8),
+    ]
+
+
+class NativeSequence:
+    """Time a prepared sequence of C ABI kernels and fills in one native C++ steady_clock interval."""
+
+    def __init__(self, calls: tuple[Any, ...] | list[Any], *, work_dir: Path | str | None = None) -> None:
+        bindings = tuple(
+            binding
+            for call in calls
+            for binding in (
+                call.native_calls() if hasattr(call, "native_calls") else (call.native_call(),)
+            )
+        )
+        fills = []
+        signatures: list[tuple[str, tuple[str, ...]]] = []
+        entries = []
+        owners = []
+        self.bindings = bindings
+        self.arguments = {}
+        for binding in bindings:
+            if not hasattr(binding, "function"):
+                if not (
+                    isinstance(getattr(binding, "address", None), int)
+                    and isinstance(getattr(binding, "count", None), int)
+                    and binding.count >= 0
+                    and isinstance(getattr(binding, "value", None), bytes)
+                    and len(binding.value) in (1, 2, 4, 8)
+                ):
+                    raise TypeError("unknown native sequence entry")
+                fills.append(
+                    _Fill(
+                        binding.address,
+                        binding.count,
+                        len(binding.value),
+                        (ct.c_ubyte * 8)(*binding.value),
+                    )
+                )
+                entries.append(_Call(None, None, 0, len(fills)))
+                continue
+            function = binding.function
+            types = binding.argument_types
+            result = getattr(binding, "return_type", None)
+            signature = (_ctype_name(result) if result else "void", tuple(_ctype_name(t) for t in types))
+            if signature not in signatures:
+                signatures.append(signature)
+            values = binding.arguments
+            self.arguments[len(entries)] = values
+            pointers = (ct.c_void_p * len(values))(*(ct.addressof(v) for v in values))
+            owners.append((binding, values, pointers))
+            entries.append(
+                _Call(ct.cast(function, ct.c_void_p), pointers, signatures.index(signature), 0)
+            )
+        self.owners = owners
+        self.calls = (_Call * len(entries))(*entries)
+        self.fills = (_Fill * len(fills))(*fills)
+        cases = []
+        for index, (result, types) in enumerate(signatures):
+            arguments = ", ".join(f"*static_cast<{t}*>(call.arguments[{i}])" for i, t in enumerate(types))
+            invoke = f"reinterpret_cast<{result} (*)({', '.join(types)})>(call.function)({arguments})"
+            statement = (
+                invoke + ";"
+                if result == "void"
+                else f"if ((*status = {invoke})) {{ *failed = i; return 0; }}"
+            )
+            cases.append(f"case {index}: {statement} break;")
+        source = (
+            """#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+struct Call { void* function; void** arguments; size_t signature; size_t fill; };
+struct Fill { void* data; size_t count; size_t width; unsigned char value[8]; };
+template<size_t Width> void initialize(const Fill& fill) {
+    auto* data = static_cast<unsigned char*>(fill.data);
+    for (size_t i = 0; i < fill.count; ++i)
+        std::memcpy(data + i * Width, fill.value, Width);
+}
+extern "C" double measure(Call* calls, size_t count, Fill* fills, int32_t* status, size_t* failed) {
+    auto begin = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < count; ++i) {
+        const auto& call = calls[i];
+        if (call.fill) {
+            const auto& fill = fills[call.fill - 1];
+            switch (fill.width) {
+            case 1: initialize<1>(fill); break;
+            case 2: initialize<2>(fill); break;
+            case 4: initialize<4>(fill); break;
+            case 8: initialize<8>(fill); break;
+            }
+            continue;
+        }
+        switch (call.signature) {
+"""
+            + "\n".join(cases)
+            + """
+        }
+    }
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+}
+"""
+        )
+        root = Path(work_dir) if work_dir is not None else Path(tempfile.gettempdir()) / "compilerinfra-bench-native"
+        root.mkdir(parents=True, exist_ok=True)
+        self.directory = path = Path(tempfile.mkdtemp(prefix="sequence-", dir=root))
+        (path / "timer.cpp").write_text(source, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                *shlex.split(os.environ.get("CXX", "c++")),
+                "-std=c++17",
+                "-O2",
+                "-shared",
+                "-fPIC",
+                str(path / "timer.cpp"),
+                "-o",
+                str(path / "timer.so"),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode:
+            (path / "compiler.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
+            raise RuntimeError(f"native sequence timer compilation failed; see {path}: " + proc.stderr)
+        self.library = ct.CDLL(str(path / "timer.so"))
+        self.measure = self.library.measure
+        self.measure.argtypes = [
+            ct.POINTER(_Call),
+            ct.c_size_t,
+            ct.POINTER(_Fill),
+            ct.POINTER(ct.c_int32),
+            ct.POINTER(ct.c_size_t),
+        ]
+        self.measure.restype = ct.c_double
+
+    def run(self) -> float:
+        for binding in self.bindings:
+            if hasattr(binding, "validate"):
+                binding.validate()
+        status, failed = ct.c_int32(), ct.c_size_t()
+        elapsed = self.measure(self.calls, len(self.calls), self.fills, ct.byref(status), ct.byref(failed))
+        if status.value:
+            self.bindings[failed.value].check_status(status.value, self.arguments[failed.value])
+        for binding in self.bindings:
+            if hasattr(binding, "complete"):
+                binding.complete()
+        return elapsed
+
+    def close(self) -> None:
+        self.measure = None
+        self.library = None
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
+class CpuDeviceAdapter(DeviceAdapter):
+    kind = "cpu"
+    exclusive_methods = ()
+    default_operator_method = None
+
+    def attach_call(
+        self,
+        call: Any,
+        *,
+        native_source: Any = None,
+        work_dir: Path | str | None = None,
+        reset: Any = _UNSET,
+    ) -> Any:
+        if call.native_measure is not None:
+            return call
+        if reset is _UNSET:
+            restore = lambda: call.reset() if call.reset is not None else None
+        else:
+            restore = reset or (lambda: None)
+        if native_source is not None and (
+            hasattr(native_source, "native_call") or hasattr(native_source, "native_calls")
+        ):
+            holder: dict[str, NativeSequence] = {}
+
+            def measure_seq(settings: Any) -> list[float]:
+                if "timer" not in holder:
+                    holder["timer"] = NativeSequence((native_source,), work_dir=work_dir)
+                return sample_timer(holder["timer"], settings, restore, metadata=call.metadata)
+
+            prev_close = call.close
+
+            def close_seq() -> None:
+                if "timer" in holder:
+                    holder.pop("timer").close()
+                if prev_close is not None:
+                    prev_close()
+
+            call.native_measure = measure_seq
+            call.close = close_seq
+            call.timing = "cpu_native_monotonic"
+            return call
+
+        def run_host() -> float:
+            t0 = time.perf_counter()
+            call.launch()
+            return (time.perf_counter() - t0) * 1000.0
+
+        call.native_measure = lambda settings: sample_native_call(
+            run_host, settings, restore, metadata=call.metadata
+        )
+        call.timing = "cpu_monotonic"
+        return call
+
+    def transfer_to_device(self, value: Any, device: str) -> Any:
+        if hasattr(value, "to") and hasattr(value, "device"):
+            return value.to("cpu")
+        return value
+
+    def transfer_to_host(self, value: Any, *, to_numpy: bool = False) -> Any:
+        if to_numpy and hasattr(value, "detach"):
+            return value.detach().cpu().numpy()
+        return value
+
+    def time_microbenchmark(
+        self,
+        fn: Callable[[], Any],
+        *,
+        device: str = "cpu",
+        warmup: int = 1,
+        samples: int = 9,
+    ) -> list[float]:
+        for _ in range(warmup):
+            fn()
+        out = []
+        for _ in range(samples):
+            t0 = time.perf_counter_ns()
+            fn()
+            out.append(float(time.perf_counter_ns() - t0))
+        return out
+
+
+ADAPTER = CpuDeviceAdapter()
