@@ -1,4 +1,4 @@
-"""Declarative benchmark suite registry with zero-SDK registration and exit joining."""
+"""Declarative benchmark suite registry with zero-SDK registration, exit joining, and ReferenceProviders."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import sys
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .exits import ExitSpec
+from .providers import ProviderRegistry
 
 
 def _default_loader(spec: str) -> Callable[[Any], Any]:
@@ -28,6 +29,7 @@ class WorkloadDeclaration:
     implementations: tuple[str, ...]
     source_file: str
     source_line: int
+    tags: tuple[str, ...] = ()
     oracle: str = ""
     default_baseline: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -44,11 +46,15 @@ class SuiteRegistry:
         self,
         *,
         loader: Callable[[str], Callable[[Any], Any]] = _default_loader,
-        baseline_device_kinds: Mapping[str, str] | None = None,
+        providers: ProviderRegistry | None = None,
     ) -> None:
         self._entries: dict[str, WorkloadDeclaration] = {}
         self._loader = loader
-        self._baseline_device_kinds = dict(baseline_device_kinds or {})
+        self._providers = providers
+
+    @property
+    def providers(self) -> ProviderRegistry | None:
+        return self._providers
 
     def register(
         self,
@@ -57,7 +63,8 @@ class SuiteRegistry:
         family: str,
         factory: str,
         argument: str,
-        implementations: Sequence[str],
+        implementations: Sequence[str] = (),
+        tags: Sequence[str] = (),
         oracle: str = "",
         default_baseline: str | None = None,
         source_file: str | None = None,
@@ -76,15 +83,31 @@ class SuiteRegistry:
             source_file = str(Path(source_file).resolve())
             source_line = int(source_line)
 
-        dedup_impls = tuple(dict.fromkeys(str(x) for x in implementations))
+        tag_tuple = tuple(dict.fromkeys(str(t) for t in tags if t))
+        provider_impls = (
+            self._providers.implementations_for(tag_tuple)
+            if self._providers is not None and tag_tuple
+            else []
+        )
+        dedup_impls = tuple(dict.fromkeys([*provider_impls, *(str(x) for x in implementations)]))
         meta: dict[str, Any] = {
             "name": name,
             "family": family,
             "implementations": list(dedup_impls),
         }
+        if self._providers is not None and tag_tuple:
+            prov_descs = self._providers.implementation_descriptions_for(tag_tuple)
+            if prov_descs:
+                meta["implementation_descriptions"] = dict(prov_descs)
         if extra_metadata:
             for k, v in extra_metadata.items():
-                if k not in ("name", "family", "implementations"):
+                if k in ("name", "family", "implementations"):
+                    continue
+                if k == "implementation_descriptions" and isinstance(v, Mapping):
+                    merged = dict(meta.get("implementation_descriptions", {}))
+                    merged.update(v)
+                    meta["implementation_descriptions"] = merged
+                else:
                     meta[k] = v
 
         decl = WorkloadDeclaration(
@@ -95,6 +118,7 @@ class SuiteRegistry:
             implementations=dedup_impls,
             source_file=source_file,
             source_line=source_line,
+            tags=tag_tuple,
             oracle=oracle,
             default_baseline=default_baseline,
             metadata=meta,
@@ -135,7 +159,7 @@ class SuiteRegistry:
         exit_prefix: str = "intent-v2:",
         compiler_prefixes: Sequence[str] = ("intent-v2:", "intent:"),
     ) -> dict[str, Any]:
-        """Join a declared workload with the product's exits, device kinds, and reference providers."""
+        """Join a declared workload with the product's exits, device kinds, and ReferenceProviders."""
         if name not in self._entries:
             raise KeyError(f"unknown workload: {name}")
         decl = self._entries[name]
@@ -160,21 +184,23 @@ class SuiteRegistry:
         references: list[str] = []
         for impl in decl.implementations:
             if any(impl.startswith(pref) for pref in compiler_prefixes):
-                # Also map V1 compiler targets if no V2 exit matched yet
                 if impl.startswith("intent:"):
                     tgt = impl.partition(":")[2]
                     if tgt in exits:
                         device_kinds.add(exits[tgt].device_kind)
-                    elif tgt in self._baseline_device_kinds:
-                        device_kinds.add(self._baseline_device_kinds[tgt])
+                    elif self._providers is not None:
+                        device_kinds.update(self._providers.device_kinds_for_implementation(tgt))
                 continue
             references.append(impl)
-            if impl in self._baseline_device_kinds:
-                device_kinds.add(self._baseline_device_kinds[impl])
+            if self._providers is not None:
+                device_kinds.update(
+                    self._providers.device_kinds_for_implementation(impl, tags=decl.tags)
+                )
 
-        return {
+        row: dict[str, Any] = {
             "name": decl.name,
             "family": decl.family,
+            "tags": list(decl.tags),
             "source_location": {"file": decl.source_file, "line": decl.source_line},
             "factory": decl.factory,
             "exits": covered_exits,
@@ -184,6 +210,11 @@ class SuiteRegistry:
             "default_baseline": decl.default_baseline,
             "implementations": list(decl.implementations),
         }
+        if self._providers is not None and decl.tags:
+            tiers = self._providers.semantic_tiers_for(decl.tags)
+            if tiers:
+                row["semantic_comparisons"] = tiers
+        return row
 
     def list_entries(
         self,

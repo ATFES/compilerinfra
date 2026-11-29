@@ -27,6 +27,13 @@ from .numerics import (
     seed_sentinel,
     summarize_size_scaling,
 )
+from .providers import (
+    ProviderClaim,
+    ProviderRegistry,
+    ReferenceProvider,
+    SemanticTier,
+    discover_providers,
+)
 from .registry import SuiteRegistry, WorkloadDeclaration
 from .timing import (
     DeviceBusyError,
@@ -51,6 +58,10 @@ __all__ = [
     "LatencyComparison",
     "NativeSequence",
     "ProbeSpec",
+    "ProviderClaim",
+    "ProviderRegistry",
+    "ReferenceProvider",
+    "SemanticTier",
     "SentinelGuard",
     "SuiteRegistry",
     "ToleranceOverride",
@@ -62,6 +73,7 @@ __all__ = [
     "cuda_event_batch",
     "device_window",
     "discover_product_exits",
+    "discover_providers",
     "evaluate_outputs",
     "execute_timed_stages",
     "find_device_adapter",
