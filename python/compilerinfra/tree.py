@@ -381,3 +381,41 @@ def tree(root, complete=True, extension_roots=None):
 
 def provenance(layout):
     return {k: fingerprint(Path(p)) for k, p in layout["packages"].items()}
+
+
+def sdk_provenance(sdk_root=None):
+    """Return version and source/build provenance of the active CompilerInfra SDK."""
+    here = Path(__file__).resolve()
+    if sdk_root is not None:
+        root = Path(sdk_root).resolve()
+        if (root / ".git").exists() or (root / "PKG-INFO").is_file():
+            return {"version": SDK_VERSION, **fingerprint(root)}
+    repo_root = here.parents[2]
+    if (repo_root / "CMakeLists.txt").is_file() and (repo_root / ".git").exists():
+        try:
+            return {"version": SDK_VERSION, "path": str(here.parent), **fingerprint(repo_root)}
+        except Exception:
+            pass
+    embedded = here.with_name("provenance.json")
+    if embedded.is_file():
+        data = read(embedded)
+        if isinstance(data, dict):
+            return {"version": SDK_VERSION, "path": str(here.parent), **data}
+    try:
+        from importlib.metadata import distribution
+
+        dist = distribution("compilerinfra")
+        direct = dist.read_text("direct_url.json")
+        if direct:
+            info = json.loads(direct)
+            out = {"version": SDK_VERSION, "path": str(here.parent)}
+            vcs = info.get("vcs_info") or {}
+            if vcs.get("commit_id"):
+                out["revision"] = str(vcs["commit_id"])
+            arch = (info.get("archive_info") or {}).get("hashes") or {}
+            if arch.get("sha256"):
+                out["sha256"] = str(arch["sha256"])
+            return out
+    except Exception:
+        pass
+    return {"version": SDK_VERSION, "path": str(here.parent)}

@@ -49,6 +49,9 @@ class DeviceAdapter:
     def describe_device(self, device: str) -> dict[str, Any]:
         return {}
 
+    def runtime_provenance(self, device: str) -> dict[str, dict[str, Any]]:
+        return {}
+
     def supports_prebound_dtype(self, dtype: str) -> bool:
         return True
 
@@ -148,3 +151,10 @@ def transfer_to_host(value: Any, device: str, *, to_numpy: bool = False) -> Any:
     if adapter is None:
         return value
     return map_leaves(value, lambda leaf: adapter.transfer_to_host(leaf, to_numpy=to_numpy))
+
+
+def collect_device_provenance(device: str) -> dict[str, dict[str, Any]]:
+    adapter = find_device_adapter(device)
+    if adapter is None:
+        return {}
+    return adapter.runtime_provenance(device)

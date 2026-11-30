@@ -107,5 +107,12 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/CompilerInfraConfigVersion.cmake"
 install(DIRECTORY python/compilerinfra DESTINATION "${config_dir}/python" PATTERN "__pycache__" EXCLUDE)
 set(COMPILERINFRA_PYTHON_INSTALL_DIR "lib/python${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}/site-packages" CACHE STRING "Python package directory relative to installation")
 install(DIRECTORY python/compilerinfra DESTINATION "${COMPILERINFRA_PYTHON_INSTALL_DIR}" PATTERN "__pycache__" EXCLUDE)
+install(CODE "
+  execute_process(COMMAND \"${Python3_EXECUTABLE}\" -B \"${CMAKE_CURRENT_SOURCE_DIR}/cmake/tree_build.py\" sdk-provenance
+    \"${CMAKE_CURRENT_SOURCE_DIR}\"
+    \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${config_dir}/python/compilerinfra/provenance.json\"
+    \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${COMPILERINFRA_PYTHON_INSTALL_DIR}/compilerinfra/provenance.json\"
+    COMMAND_ERROR_IS_FATAL ANY)
+")
 install(EXPORT CompilerInfraTargets NAMESPACE CompilerInfra:: DESTINATION "${config_dir}")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/CompilerInfraConfig.cmake" cmake/CompilerInfraComponents.cmake DESTINATION "${config_dir}")

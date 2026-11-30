@@ -9,7 +9,7 @@ import sys
 # Installed next to the SDK hook, also usable from the source SDK.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "python"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-from compilerinfra.tree import AREAS, provenance, tree
+from compilerinfra.tree import AREAS, provenance, sdk_provenance, tree, write
 
 
 def ident(key):
@@ -120,6 +120,7 @@ def generated(model, out):
                 continue
             model["kernel_sources"][asset["path"]] = content
     model["fingerprint"] = provenance(model)
+    model["compilerinfra_provenance"] = sdk_provenance()
     model["library"] = (out / "library.path").read_text().strip()
     for u in model["units"].values():
         u["package"], u["directory"] = unit_directory(model, u)
@@ -310,6 +311,12 @@ def audit(model):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "sdk-provenance":
+        prov = dict(sdk_provenance(Path(sys.argv[2])))
+        prov.pop("path", None)
+        for dst in map(Path, sys.argv[3:]):
+            write(dst, prov)
+        sys.exit(0)
     if sys.argv[1] == "publish":
         from compilerinfra.installation import publish
         from tempfile import TemporaryDirectory

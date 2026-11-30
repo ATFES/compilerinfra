@@ -6,8 +6,8 @@
 
 | 归属 | 承载内容 |
 |---|---|
-| `compilerinfra`（`cmake/`、`python/compilerinfra/`） | `CIMEAS1` 自描述产物包与已解析 IR 生效数值许可头（`numerical_permissions`）、`timed_receipt` 回执封签、`check_protocol` 协议核对、结构代价模型预测误差计分。保持零第三方依赖。 |
-| `compilerinfra/bench/`（`compilerinfra-bench`） | 通用评测机制：`PreparedCall` 与结果/计分板 schema（含默认档与同语义对比行）、环境与本机/SSH 传输及设备 `flock`、设备计时插件与校准微基准计时器、冷热阶段拆分与 IQR 倍率区间判定、数值正确性判据（双参照、硬检查与哨兵、RMS 缩放 `assert_close`、Dynamo `same()` k 倍规则、探针、带理由覆盖、按索引回查原值原语）、`SuiteRegistry` 与 `ReferenceProvider` 协议。零依赖任何产品包；`torch` 等设备框架按需延迟导入。 |
+| `compilerinfra`（`cmake/`、`python/compilerinfra/`） | `CIMEAS1` 自描述产物包与 `compile_runtime` 回执（含构建 `fingerprint`、SDK/产品版本及已解析 IR 生效数值许可头 `numerical_permissions`）、`timed_receipt` 回执封签、`check_protocol` 协议核对、结构代价模型预测误差计分。保持零第三方依赖。 |
+| `compilerinfra/bench/`（`compilerinfra-bench`） | 通用评测机制：`PreparedCall` 与结果/计分板 schema（含默认档与同语义对比行）、工具链与产物来源核验（`evaluate_provenance`，错配显式置 `provenance_mismatch`）、环境与本机/SSH 传输及设备 `flock`、设备计时插件与校准微基准计时器、冷热阶段拆分与 IQR 倍率区间判定、数值正确性判据（双参照、硬检查与哨兵、RMS 缩放 `assert_close`、Dynamo `same()` k 倍规则、探针、带理由覆盖、按索引回查原值原语）、`SuiteRegistry` 与 `ReferenceProvider` 协议。零依赖任何产品包；`torch` 等设备框架按需延迟导入。 |
 | 产品 Bench 套件（如 `Intent-Bench`） | 具体 workload 与输入构造、数学 oracle、成熟库绑定（ATen/GGML/CNNL/CUB 等）与不透明 `ReferenceProvider` tag 词表、算子输出规范化（如 MoE 并列块排序）、带出处理由的 `ToleranceOverride`、产品的公开 JIT/产物绑定器。 |
 | 产品出口（`exits/<exit>/`） | 校准微核源码及 `capabilities/<profile>.calibration.json` 机器参数；微核由骨架的校准计时 harness 驱动。 |
 
@@ -26,8 +26,8 @@ dtype 精度特性（含 FP32/FP16/BF16/FP64 及 E4M3FN/E5M2 等低精度浮点�
 
 禁止新增 `group8` 等按批次、里程碑或版本代际命名的文件；套件与产品示例目录一律按稳定领域划分。四类扩展各自只改一处：
 
-1. **新增出口**：只在产品仓 `exits/<exit>/` 登记并声明 `device_kind`；套件经产品公开接口动态枚举出口，不维护静态出口元组。
-2. **新增设备**：只在骨架 `compilerinfra/bench/compilerinfra_bench/devices/<kind>.py` 登记一处 `DeviceAdapter`（互斥锁键、缓存冲刷、流同步、硬件计时器），由包自动发现。
+1. **新增出口**：只在产品仓 `exits/<exit>/` 登记并声明 `device_kind`，在对应 `runtime/<exit>/binding/target.py` 的 `toolchain_provenance()` 声明其下游编译器版本读取；套件经产品公开接口动态枚举出口，不维护静态出口元组。
+2. **新增设备**：只在骨架 `compilerinfra/bench/compilerinfra_bench/devices/<kind>.py` 登记一处 `DeviceAdapter`（互斥锁键、缓存冲刷、流同步、硬件计时器、`runtime_provenance`），由包自动发现。
 3. **新增参照实现**：只在套件 `providers/<lib>.py` 登记一处 `ReferenceProvider`（自动发现）；匹配所用的 tag 对骨架保持为不透明字符串，词表归套件（可同时包含算子专属 tag 与通用能力 tag，如绑定纯 PyTorch `oracle` 的 `pytorch:oracle`、`inductor:oracle`）。
 4. **新增 workload**：作者程序写在产品对应领域示例模块并由 `examples.py` 导出；Bench 侧只在套件对应领域模块 `workloads/<domain>.py` 登记一处规格（含输入、数学 oracle、参测能力 tag 与必要的带理由覆盖）。
 

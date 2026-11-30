@@ -345,19 +345,39 @@ static const char *compile(const ci_compiler *c, const char *exit,
       range, text ? IRFormat::Assembly : IRFormat::Bytecode);
   if (!bytes)
     return finish(error(bytes.takeError()));
+  auto buildProvenance = [&]() {
+    Object prov{{"fingerprint", *c->manifest->get("fingerprint")}};
+    if (auto *prod = c->manifest->getObject("product")) {
+      Object p;
+      if (auto name = prod->getString("name"))
+        p["name"] = *name;
+      if (auto ver = prod->getString("version"))
+        p["version"] = *ver;
+      prov["product"] = std::move(p);
+    }
+    if (auto *ci = c->manifest->get("compilerinfra_provenance"))
+      prov["compilerinfra"] = *ci;
+    return prov;
+  };
+  if ((trace || package || receipt) && !through)
+    artifactHash = hash(bytes->data(), bytes->size());
   if (receipt)
     *receipt = copy(serialize(Object{
         {"compilation_id", id},
         {"compiler_candidate", c->id},
+        {"exit", exit},
+        {"artifact_sha256", artifactHash},
         {"decisions", llvm::json::Array(decisions)},
-        {"numerical_permissions", Object(numericalPermissions)}}));
-  if (trace && !through) artifactHash=hash(bytes->data(),bytes->size());
+        {"numerical_permissions", Object(numericalPermissions)},
+        {"fingerprint", *c->manifest->get("fingerprint")},
+        {"provenance", buildProvenance()}}));
   if (package && !through) {
     auto header = serialize(Object{{"compilation_id", id}, {"compiler_candidate", c->id},
         {"artifact_sha256", artifactHash}, {"decisions", llvm::json::Array(decisions)},
         {"numerical_permissions", Object(numericalPermissions)},
         {"root_sha256", root}, {"exit", exit}, {"configuration", configuration()},
-        {"fingerprint", *c->manifest->get("fingerprint")}});
+        {"fingerprint", *c->manifest->get("fingerprint")},
+        {"provenance", buildProvenance()}});
     auto contents = std::string("CIMEAS1\n") + llvm::utostr(header.size()) + "\n" + header;
     contents.append(bytes->data(), bytes->size());
     packageHash = hash(contents.data(), contents.size());

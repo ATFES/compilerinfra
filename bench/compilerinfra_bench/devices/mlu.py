@@ -72,6 +72,32 @@ class MluDeviceAdapter(DeviceAdapter):
     def supports_prebound_dtype(self, dtype: str) -> bool:
         return dtype != "f8e4m3fn"
 
+    def runtime_provenance(self, device: str) -> dict[str, dict[str, Any]]:
+        import torch
+        import torch_mlu
+
+        out: dict[str, dict[str, Any]] = {
+            "torch": {
+                "version": str(torch.__version__),
+                "path": str(Path(torch.__file__).resolve()),
+            },
+            "torch_mlu": {
+                "version": str(getattr(torch_mlu, "__version__", "loaded")),
+                "path": str(Path(torch_mlu.__file__).resolve()),
+            },
+        }
+        try:
+            lib = _load_cnrt()
+            cnrt_info: dict[str, Any] = {"available": True}
+            if getattr(lib, "_name", None) and os.path.isfile(lib._name):
+                resolved = Path(lib._name).resolve()
+                cnrt_info["path"] = str(resolved)
+                cnrt_info["mtime_ns"] = int(resolved.stat().st_mtime_ns)
+            out["cnrt"] = cnrt_info
+        except Exception as exc:
+            out["cnrt"] = {"available": False, "error": str(exc)}
+        return out
+
     def synchronize(self, call: Any) -> None:
         import torch
         import torch_mlu  # noqa: F401

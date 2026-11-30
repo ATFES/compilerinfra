@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 import gc
+from pathlib import Path
 import time
 from typing import Any, Callable
 
@@ -147,6 +148,23 @@ class CudaDeviceAdapter(DeviceAdapter):
             "compute_capability": [props.major, props.minor],
             "torch_version": torch.__version__,
         }
+
+    def runtime_provenance(self, device: str) -> dict[str, dict[str, Any]]:
+        import torch
+
+        out: dict[str, dict[str, Any]] = {
+            "torch": {
+                "version": str(torch.__version__),
+                "cuda_version": str(getattr(torch.version, "cuda", "") or ""),
+                "path": str(Path(torch.__file__).resolve()),
+            }
+        }
+        try:
+            rt_ver = torch.cuda.cudart().cudaRuntimeGetVersion()
+            out["cuda_runtime"] = {"version": str(rt_ver)}
+        except Exception:
+            pass
+        return out
 
     def transfer_to_device(self, value: Any, device: str) -> Any:
         import torch

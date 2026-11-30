@@ -8,12 +8,14 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Callable
 
 import numpy as np
 
+from ..provenance import command_version
 from . import DeviceAdapter, _UNSET
 
 
@@ -299,6 +301,21 @@ class CpuDeviceAdapter(DeviceAdapter):
         if to_numpy and hasattr(value, "detach"):
             return value.detach().cpu().numpy()
         return value
+
+    def runtime_provenance(self, device: str) -> dict[str, dict[str, Any]]:
+        cxx_words = shlex.split(os.environ.get("CXX", "c++"))
+        info: dict[str, dict[str, Any]] = {
+            "numpy": {"version": str(np.__version__), "path": str(Path(np.__file__).resolve())},
+        }
+        if cxx_words:
+            info["host_cxx"] = command_version(cxx_words[0])
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None and getattr(torch_mod, "__file__", None):
+            info["torch"] = {
+                "version": str(torch_mod.__version__),
+                "path": str(Path(torch_mod.__file__).resolve()),
+            }
+        return info
 
     def time_microbenchmark(
         self,
