@@ -7,6 +7,35 @@ from pathlib import Path
 import sys
 from compilerinfra_dev.actions import Catalog
 from compilerinfra_dev.scope import Scope
+from compilerinfra_dev.workspace import workspace_gc
+
+
+def _run_workspace_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="compilerinfra-dev workspace",
+        description="Manage development git worktrees safely.",
+    )
+    parser.add_argument("--workspace", type=Path, default=Path.cwd())
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+    gc_parser = sub.add_parser(
+        "gc",
+        help="Remove clean linked git worktrees whose branches are already merged",
+    )
+    gc_parser.add_argument("root", nargs="?", type=Path, default=None, help="Worktree directory root to scan")
+    gc_parser.add_argument("--root", dest="root_opt", type=Path, default=None, help="Worktree directory root to scan")
+    gc_parser.add_argument("--target", default="main", help="Target branch ref to verify merge ancestry against")
+    gc_parser.add_argument("--exclude", action="append", default=[], help="Worktree name or path prefix to preserve")
+    gc_parser.add_argument("--dry-run", action="store_true", help="Report removable worktrees without deleting")
+    parsed = parser.parse_args(argv)
+    target_root = parsed.root_opt or parsed.root or parsed.workspace
+    report = workspace_gc(
+        target_root,
+        target=parsed.target,
+        exclude=parsed.exclude,
+        dry_run=parsed.dry_run,
+    )
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
 
 
 def options():
@@ -14,7 +43,7 @@ def options():
         description=__doc__,
         epilog=(
             "Common one-shot actions: layout, components, inspect, explain, "
-            "doctor, bench-list, bench-describe <workload>, compile, derive, compare, impact."
+            "doctor, bench-list, bench-describe <workload>, workspace gc [root], compile, derive, compare, impact."
         ),
     )
     parser.add_argument("--library", type=Path)
@@ -130,6 +159,11 @@ def main():
 
 
 def cli():
+    argv = sys.argv[1:]
+    if "workspace" in argv:
+        idx = argv.index("workspace")
+        if idx == 0 or (idx >= 2 and argv[0] == "--workspace"):
+            raise SystemExit(_run_workspace_cli(argv[:idx] + argv[idx + 1 :]))
     asyncio.run(host(False))
 
 

@@ -4,7 +4,7 @@ import base64
 import difflib
 from pathlib import Path
 from typing import Any
-from . import inspection, scaffold
+from . import inspection, scaffold, workspace
 from .plugins import Actions
 
 
@@ -99,9 +99,24 @@ class Catalog:
             """Describe a Bench workload's source file:line, reachable exits, devices, and references."""
             return scope.bench_describe(workload, compiler)
 
+        def workspace_gc_action(
+            root: str | None = None,
+            target: str = "main",
+            exclude: list[str] | None = None,
+            dry_run: bool = False,
+        ):
+            """Remove clean linked git worktrees whose branches are already merged."""
+            return workspace.workspace_gc(
+                root or scope.workspace,
+                target=target,
+                exclude=exclude or (),
+                dry_run=dry_run,
+            )
+
         action("doctor", doctor)
         action("bench-list", bench_list)
         action("bench-describe", bench_describe)
+        action("workspace-gc", workspace_gc_action)
         action("compile", compile_ir)
         if scope.profile == "runtime":
             return
