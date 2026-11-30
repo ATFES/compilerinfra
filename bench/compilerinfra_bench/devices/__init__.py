@@ -47,7 +47,7 @@ class DeviceAdapter:
         return None
 
     def end_occupancy_probe(self, device: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
-        return {"contended": False}
+        return {"warn": False}
 
     def synchronize(self, call: Any) -> None:
         pass

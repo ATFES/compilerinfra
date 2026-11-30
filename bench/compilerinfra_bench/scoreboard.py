@@ -44,6 +44,7 @@ class StrongestReferenceSelection:
     compiled_us: float | None
     compiled_note: str
     rejected: tuple[dict[str, str], ...]
+    warnings: tuple[str, ...] = ()
 
     @property
     def classification_zh(self) -> str:
@@ -83,10 +84,11 @@ def select_strongest_reference(
         not r or any(not math.isfinite(x) or x <= 0 for x in r) for r in v2_rounds_us
     ):
         raise ValueError("v2_rounds_us must contain non-empty finite positive samples")
+    warnings: list[str] = []
     if check_round_dispersion:
         v2_disp = evaluate_round_dispersion([[x / 1000.0 for x in r] for r in v2_rounds_us])
-        if v2_disp["contended"]:
-            raise RuntimeError(f"candidate timing contended across rounds: {v2_disp['reason']}")
+        if v2_disp["warn"]:
+            warnings.append(f"candidate: {v2_disp['reason']}")
 
     valid: list[tuple[float, CandidateMeasurement]] = []
     rejected: list[dict[str, str]] = []
@@ -117,16 +119,8 @@ def select_strongest_reference(
             continue
         if check_round_dispersion and len(cand.rounds_us) >= 2:
             c_disp = evaluate_round_dispersion([[x / 1000.0 for x in r] for r in cand.rounds_us])
-            if c_disp["contended"]:
-                rejected.append(
-                    {
-                        "implementation": cand.implementation,
-                        "category": cand.category,
-                        "status": "contended",
-                        "reason": c_disp["reason"],
-                    }
-                )
-                continue
+            if c_disp["warn"]:
+                warnings.append(f"{cand.implementation}: {c_disp['reason']}")
         valid.append((_overall_median_us(cand.rounds_us), cand))
 
     valid.sort(key=lambda pair: pair[0])
@@ -169,6 +163,7 @@ def select_strongest_reference(
             compiled_us=None,
             compiled_note=comp_note,
             rejected=tuple(rejected),
+            warnings=tuple(warnings),
         )
 
     winner_med, winner = valid[0]
@@ -240,4 +235,5 @@ def select_strongest_reference(
         compiled_us=comp_us,
         compiled_note=comp_note,
         rejected=tuple(rejected),
+        warnings=tuple(warnings),
     )

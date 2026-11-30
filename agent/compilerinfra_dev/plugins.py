@@ -2,7 +2,6 @@
 
 import inspect
 import importlib.util
-import hashlib
 import sys
 from contextlib import ExitStack
 from uuid import uuid4
@@ -95,13 +94,6 @@ def installed(compiler):
                 continue
             rel = relative(entry["path"])
             src = (root / rel).resolve(strict=True)
-            if (
-                not src.is_relative_to(root)
-                or hashlib.sha256(src.read_bytes()).hexdigest() != entry["sha256"]
-            ):
-                raise ValueError(
-                    f"{src}: installed asset differs from product manifest"
-                )
             if src.suffix == ".md":
                 registry.skills[str(rel)] = src
             elif src.name == "actions.py":

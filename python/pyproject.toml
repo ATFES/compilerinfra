@@ -1,14 +1,13 @@
 [build-system]
-requires = ["setuptools>=77.0.3"]
+requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "compilerinfra"
-dynamic = ["version"]
+version = "0.6.0"
 description = "In-process bindings for CompilerInfra product libraries"
 requires-python = ">=3.10"
-license = "Apache-2.0"
-license-files = ["LICENSE"]
+license = {text = "Apache-2.0"}
 
 [tool.setuptools]
 packages = ["compilerinfra"]

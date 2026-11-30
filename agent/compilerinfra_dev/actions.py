@@ -21,24 +21,22 @@ class Catalog:
             """Describe the linked tree, native owners, source locations and actual configuration."""
             return scope.values[scope.key(compiler)].description
 
+        def components(
+            compiler: str = "base",
+            unit: str | None = None,
+            kind: str | None = None,
+            exit: str | None = None,
+        ):
+            """List registered components with source locations, filtered by unit, kind, or exit."""
+            return inspection.query_components(
+                scope, compiler=compiler, unit=unit, kind=kind, exit_filter=exit
+            )
+
         def inspect_compiler(
             compiler: str = "base",
-            view: str | None = None,
-            exit: str | None = None,
-            records: str | None = None,
             compilation_id: str | None = None,
         ):
-            """Inspect the installed compiler, resolved IR numerical permissions, or 'parity' / 'readiness' views."""
-            if view == "parity":
-                return inspection.build_parity_report(
-                    scope, compiler=compiler, exit_filter=exit, records=records
-                )
-            if view == "readiness":
-                return inspection.build_readiness_report(
-                    scope, compiler=compiler, exit_filter=exit, records=records
-                )
-            if view is not None:
-                raise ValueError(f"unknown inspect view {view!r}; expected 'parity' or 'readiness'")
+            """Inspect the installed compiler layout, source locations, plugins, and optional compilation permissions."""
             out = dict(
                 layout(compiler),
                 source_locations=scope.source_locations(compiler),
@@ -49,26 +47,6 @@ class Catalog:
                 report = obs[0] if isinstance(obs, tuple) else obs
                 out["numerical_permissions"] = report.get("numerical_permissions")
             return out
-
-        def inspect_parity(
-            compiler: str = "base",
-            exit: str | None = None,
-            records: str | None = None,
-        ):
-            """Read-only parity report across node capabilities and sibling exits."""
-            return inspection.build_parity_report(
-                scope, compiler=compiler, exit_filter=exit, records=records
-            )
-
-        def inspect_readiness(
-            compiler: str = "base",
-            exit: str | None = None,
-            records: str | None = None,
-        ):
-            """Read-only per-exit readiness summary: v0.5 coverage, calibration, holdout cost-model prediction error and provenance."""
-            return inspection.build_readiness_report(
-                scope, compiler=compiler, exit_filter=exit, records=records
-            )
 
         def compile_ir(
             input: str,
@@ -99,9 +77,8 @@ class Catalog:
             }
 
         action("layout", layout)
+        action("components", components)
         action("inspect", inspect_compiler)
-        action("inspect-parity", inspect_parity)
-        action("inspect-readiness", inspect_readiness)
         def doctor(compiler: str = "base"):
             """Probe this installed compiler's optional target dependencies."""
             key = scope.key(compiler)

@@ -175,10 +175,10 @@ class CudaDeviceAdapter(DeviceAdapter):
             "including this process's own first_call/measurement; CUDA occupancy contention tracks pure-compute ('C') peer PID activity."
         )
         if not snapshot:
-            return {"contended": False, "limitations": limitation}
+            return {"warn": False, "limitations": limitation}
         after = _probe_cuda_peers(device)
         if not after:
-            return {"contended": False, "limitations": limitation}
+            return {"warn": False, "limitations": limitation}
         wall_s = max(float(after["t0"]) - float(snapshot["t0"]), 1e-6)
         wall_ticks = max(wall_s * int(snapshot["clk_tck"]), 1.0)
         before_peers: dict[int, dict[str, Any]] = snapshot["peers"]
@@ -197,9 +197,8 @@ class CudaDeviceAdapter(DeviceAdapter):
                 dt = max(0, t_after - t_before)
                 if dt >= 3 and (dt / wall_ticks) >= 0.10:
                     active_peers.append(f"pid={pid}({info['cmd']},cpu_ticks={dt})")
-        contended = bool(active_peers)
         return {
-            "contended": contended,
+            "warn": bool(active_peers),
             "gpu_util_before": snapshot["gpu_util"],
             "gpu_util_after": after["gpu_util"],
             "peer_compute_pids": sorted(after_peers),

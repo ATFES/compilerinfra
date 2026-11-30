@@ -33,13 +33,12 @@ class DeviceBusyError(RuntimeError):
 
 @dataclass(frozen=True)
 class ContentionReport:
-    contended: bool
     warn: bool
     median_ms: float
     iqr_ms: float
     rel_iqr: float
-    dispersion_contended: bool
-    occupancy_contended: bool
+    dispersion_warn: bool
+    occupancy_warn: bool
     reasons: tuple[str, ...]
     occupancy: dict[str, Any]
     threshold_source: str = (
@@ -53,13 +52,12 @@ class ContentionReport:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "contended": self.contended,
             "warn": self.warn,
             "median_ms": self.median_ms,
             "iqr_ms": self.iqr_ms,
             "rel_iqr": self.rel_iqr,
-            "dispersion_contended": self.dispersion_contended,
-            "occupancy_contended": self.occupancy_contended,
+            "dispersion_warn": self.dispersion_warn,
+            "occupancy_warn": self.occupancy_warn,
             "reasons": list(self.reasons),
             "summary": self.summary,
             "occupancy": dict(self.occupancy),
@@ -75,7 +73,7 @@ def evaluate_contention(
     gross_rel_iqr: float = IQR_GROSS_REL_THRESHOLD,
     min_iqr_ms: float = IQR_MIN_QUANTIZATION_MS,
 ) -> ContentionReport:
-    """Combine within-run relative IQR dispersion and device external occupancy signals."""
+    """Record advisory warnings for relative IQR dispersion or external device occupancy."""
     vals = [float(x) for x in samples_ms if math.isfinite(x) and x > 0]
     if len(vals) >= 4:
         q25, med, q75 = statistics.quantiles(vals, n=4, method="inclusive")
@@ -88,28 +86,32 @@ def evaluate_contention(
     else:
         med = iqr = rel_iqr = 0.0
 
-    disp_contended = bool(len(vals) >= 4 and rel_iqr >= gross_rel_iqr and iqr >= min_iqr_ms)
-    disp_warn = bool(len(vals) >= 4 and rel_iqr >= warn_rel_iqr and iqr >= min_iqr_ms * 0.5)
+    disp_gross = bool(len(vals) >= 4 and rel_iqr >= gross_rel_iqr and iqr >= min_iqr_ms)
+    disp_soft = bool(len(vals) >= 4 and rel_iqr >= warn_rel_iqr and iqr >= min_iqr_ms * 0.5)
     occ_dict = dict(occupancy) if occupancy else {}
-    occ_contended = bool(occ_dict.get("contended"))
+    occ_warn = bool(occ_dict.get("warn") or occ_dict.get("contended"))
 
     reasons: list[str] = []
-    if occ_contended:
+    if occ_warn:
         reasons.append(str(occ_dict.get("reason") or "external occupancy detected on timed device"))
-    if disp_contended:
+    if disp_gross:
         reasons.append(
             f"sample dispersion IQR/median={rel_iqr * 100:.1f}% (IQR={iqr:.4g} ms, median={med:.4g} ms) "
             f">= {gross_rel_iqr * 100:.0f}% gross threshold"
         )
-    contended = bool(occ_contended or disp_contended)
+    elif disp_soft:
+        reasons.append(
+            f"sample dispersion IQR/median={rel_iqr * 100:.1f}% (IQR={iqr:.4g} ms, median={med:.4g} ms) "
+            f">= {warn_rel_iqr * 100:.0f}% soft threshold"
+        )
+    disp_warn = bool(disp_gross or disp_soft)
     return ContentionReport(
-        contended=contended,
-        warn=bool(contended or disp_warn),
+        warn=bool(occ_warn or disp_warn),
         median_ms=med,
         iqr_ms=iqr,
         rel_iqr=rel_iqr,
-        dispersion_contended=disp_contended,
-        occupancy_contended=occ_contended,
+        dispersion_warn=disp_warn,
+        occupancy_warn=occ_warn,
         reasons=tuple(reasons),
         occupancy=occ_dict,
     )
@@ -121,27 +123,27 @@ def evaluate_round_dispersion(
     max_median_drift: float = ROUND_DRIFT_REL_THRESHOLD,
     min_drift_ms: float = ROUND_DRIFT_MIN_MS,
 ) -> dict[str, Any]:
-    """Detect cross-round median jumps (e.g. 7.02 ms -> 15.84 ms) across repeated measurement rounds."""
+    """Report advisory cross-round median drift warnings across repeated measurement rounds."""
     medians = [
         float(statistics.median(r))
         for r in rounds_samples
         if r and all(math.isfinite(x) and x > 0 for x in r)
     ]
     if len(medians) < 2:
-        return {"contended": False, "medians": medians, "rel_drift": 0.0, "reason": ""}
+        return {"warn": False, "medians": medians, "rel_drift": 0.0, "reason": ""}
     lo, hi = min(medians), max(medians)
     abs_drift = hi - lo
     rel_drift = abs_drift / lo if lo > 0 else 0.0
-    contended = bool(rel_drift >= max_median_drift and abs_drift >= min_drift_ms)
+    warn = bool(rel_drift >= max_median_drift and abs_drift >= min_drift_ms)
     return {
-        "contended": contended,
+        "warn": warn,
         "medians": medians,
         "rel_drift": rel_drift,
         "abs_drift": abs_drift,
         "reason": (
             f"cross-round median drift {rel_drift * 100:.1f}% ({lo:.4g} -> {hi:.4g}) "
             f">= {max_median_drift * 100:.0f}% threshold"
-            if contended
+            if warn
             else ""
         ),
     }
@@ -486,7 +488,7 @@ def execute_timed_stages(
             occ_result = (
                 adapter.end_occupancy_probe(call.device, occ_snapshot)
                 if adapter is not None
-                else {"contended": False}
+                else {"warn": False}
             )
             if not samples_ms or any(not math.isfinite(x) or x <= 0 for x in samples_ms):
                 raise ValueError("timer must return nonempty finite positive samples in milliseconds")

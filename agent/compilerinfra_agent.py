@@ -13,8 +13,8 @@ def options():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "Common one-shot actions: doctor, bench-list, bench-describe <workload>, "
-            "compile, inspect readiness, inspect parity, derive, compare, explain, impact."
+            "Common one-shot actions: layout, components, inspect, explain, "
+            "doctor, bench-list, bench-describe <workload>, compile, derive, compare, impact."
         ),
     )
     parser.add_argument("--library", type=Path)
@@ -68,9 +68,6 @@ async def host(mcp):
         if opts.action:
             act_name = opts.action
             raw_args = opts.arguments
-            if act_name == "inspect" and raw_args in ("parity", "readiness"):
-                act_name = f"inspect-{raw_args}"
-                raw_args = opts.extra_arguments or "{}"
             schema = catalog.schemas().get(act_name, {}).get("parameters")
             value = await invoke(act_name, _parse_cli_arguments(raw_args, schema, act_name))
             print(

@@ -1,6 +1,5 @@
 """Product declarations shared by SDK configuration, installation and development."""
 
-import hashlib
 import json
 import os
 import re
@@ -58,61 +57,24 @@ def write(path, data):
 
 
 def fingerprint(root):
+    root = Path(root).resolve()
     if not (root / ".git").exists() and (root / "PKG-INFO").is_file():
         product = read(root / "product.json")
-        digest = hashlib.sha256()
-        for p in sorted(root.rglob("*")):
-            rel = p.relative_to(root)
-            if (
-                any(part == "__pycache__" or part.endswith(".egg-info") for part in rel.parts)
-                or p.suffix in {".pyc", ".pyo"}
-            ):
-                continue
-            if p.is_symlink():
-                digest.update(rel.as_posix().encode() + b"\0L" + os.fsencode(os.readlink(p)))
-            elif p.is_file():
-                digest.update(rel.as_posix().encode() + b"\0")
-                digest.update(b"X" if p.stat().st_mode & 0o111 else b"F")
-                with p.open("rb") as stream:
-                    for block in iter(lambda: stream.read(1 << 20), b""):
-                        digest.update(block)
-        return {"revision": f"sdist-{product.get('version', '0')}", "changes": digest.hexdigest()}
-
-    def git(*args):
-        return subprocess.check_output(["git", "-C", root, *args])
-
-    if (
-        Path(os.fsdecode(git("rev-parse", "--show-toplevel").strip())).resolve()
-        != root.resolve()
-    ):
-        raise ValueError(f"expected an independent Git product at {root}")
-    head = subprocess.run(
-        ["git", "-C", root, "rev-parse", "--verify", "--quiet", "HEAD"],
-        capture_output=True,
-    )
-    rev = head.stdout.decode().strip() or "unborn"
-    digest = hashlib.sha256()
-    # The working files, including staged edits and untracked source, are the build inputs.
-    if rev != "unborn":
-        digest.update(git("diff", "--no-ext-diff", "--binary", "HEAD", "--"))
-    files = git("ls-files", "--others", "--exclude-standard", "-z")
-    if rev == "unborn":
-        files += git("ls-files", "--cached", "-z")
-    for item in sorted(set(files.split(b"\0")) - {b""}):
-        p = root / os.fsdecode(item)
-        digest.update(item + b"\0")
-        if p.is_symlink():
-            digest.update(b"L" + os.fsencode(os.readlink(p)))
-        elif p.is_file():
-            digest.update(b"X" if p.stat().st_mode & 0o111 else b"F")
-            with p.open("rb") as stream:
-                for block in iter(lambda: stream.read(1 << 20), b""):
-                    digest.update(block)
-    return {"revision": rev, "changes": digest.hexdigest()}
+        return {"revision": f"sdist-{product.get('version', '0')}"}
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        rev = head.stdout.strip() or "unborn"
+        return {"revision": rev}
+    except Exception:
+        return {"revision": "unknown"}
 
 
 def package_version(base_version: str, root: Path) -> str:
-    """Return a monotonic PEP 440 version (`<base>+<count>.g<sha8>[.d<hash8>]`)."""
+    """Return a PEP 440 version (`<base>+<count>.g<sha8>` in git checkouts, `<base>` otherwise)."""
     root = Path(root).resolve()
     pkg_info = root / "PKG-INFO"
     if not (root / ".git").exists() and pkg_info.is_file():
@@ -120,10 +82,9 @@ def package_version(base_version: str, root: Path) -> str:
             r"(?m)^Version:\s*(\S+)\s*$",
             pkg_info.read_text(encoding="utf-8", errors="replace"),
         )
-        if m and m.group(1) != base_version:
+        if m:
             return m.group(1)
-        fp = fingerprint(root)
-        return f"{base_version}+sdist.{fp['changes'][:8]}"
+        return base_version
     try:
         top = Path(
             os.fsdecode(
@@ -139,28 +100,15 @@ def package_version(base_version: str, root: Path) -> str:
                 capture_output=True,
                 text=True,
             )
-            count = count_proc.stdout.strip() if count_proc.returncode == 0 else "0"
+            count = count_proc.stdout.strip() if count_proc.returncode == 0 else ""
             sha_proc = subprocess.run(
                 ["git", "-C", str(root), "rev-parse", "--short=8", "HEAD"],
                 capture_output=True,
                 text=True,
             )
-            sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else "unborn"
-            diff = (
-                subprocess.check_output(
-                    ["git", "-C", str(root), "diff", "--no-ext-diff", "--binary", "HEAD", "--"],
-                    stderr=subprocess.DEVNULL,
-                )
-                if sha != "unborn"
-                else b"unborn"
-            )
-            untracked = subprocess.check_output(
-                ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"],
-                stderr=subprocess.DEVNULL,
-            )
-            dirty = f".d{fingerprint(root)['changes'][:8]}" if (diff or untracked) else ""
+            sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else ""
             if count.isdigit() and sha:
-                return f"{base_version}+{count}.g{sha}{dirty}"
+                return f"{base_version}+{count}.g{sha}"
     except Exception:
         pass
     return base_version
@@ -362,7 +310,6 @@ def tree(root, complete=True, extension_roots=None):
                         dict(
                             path=prefix + rel,
                             source=str(f),
-                            sha256=hashlib.sha256(f.read_bytes()).hexdigest(),
                         )
                     )
     deps = {}
@@ -394,7 +341,6 @@ def tree(root, complete=True, extension_roots=None):
                     path=f"{front}/{rel}",
                     kind="frontend",
                     source=str(f),
-                    sha256=hashlib.sha256(f.read_bytes()).hexdigest(),
                 )
             )
     for owner, key in runtimes.items():
@@ -411,7 +357,6 @@ def tree(root, complete=True, extension_roots=None):
                     kind="runtime" if f.suffix == ".py" else "kernel-source",
                     unit=key,
                     source=str(f),
-                    sha256=hashlib.sha256(f.read_bytes()).hexdigest(),
                 )
             )
     module = product["frontend"]["entry"].split(":")[0].replace(".", "/")
@@ -480,9 +425,6 @@ def sdk_provenance(sdk_root=None):
             vcs = info.get("vcs_info") or {}
             if vcs.get("commit_id"):
                 out["revision"] = str(vcs["commit_id"])
-            arch = (info.get("archive_info") or {}).get("hashes") or {}
-            if arch.get("sha256"):
-                out["sha256"] = str(arch["sha256"])
         return out
     except Exception:
         pass

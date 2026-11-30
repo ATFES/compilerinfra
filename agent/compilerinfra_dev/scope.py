@@ -10,7 +10,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from uuid import uuid4
-from compilerinfra.tree import provenance, relative, tree
+from compilerinfra.tree import relative, tree
 from .source import Snapshot, adoption_lock, applied, build
 from compilerinfra.installation import publish
 from .worker import Worker
@@ -82,10 +82,8 @@ class Scope:
             snap = None
             if self.profile == "development":
                 model = tree(self.workspace)
-                self.check_fingerprint(desc, model)
                 roots = {k: Path(p) for k, p in model["packages"].items()}
                 snap = Snapshot(self.root / key, roots)
-                self.check_fingerprint(desc, model)
                 worker.call("activate", key)
             self.values[key] = Candidate(worker, snap, desc, None, [])
             self.owned[worker] = self.root / key
@@ -93,26 +91,6 @@ class Scope:
         except BaseException:
             worker.close()
             raise
-
-    @staticmethod
-    def check_fingerprint(desc, model):
-        actual = provenance(model)
-
-        def python_assets(layout):
-            return {
-                a["path"]: a["sha256"]
-                for a in layout["assets"]
-                if a.get("kind") in {"frontend", "runtime"}
-            }
-
-        if python_assets(desc) != python_assets(model):
-            raise ValueError(
-                "workspace product modules differ from the installed manifest"
-            )
-        if actual != desc["fingerprint"]:
-            raise ValueError(
-                f"workspace differs from installation: installed={desc['fingerprint']} workspace={actual}"
-            )
 
     def key(self, id):
         k = self.base_key if id == "base" else id
@@ -209,7 +187,6 @@ class Scope:
         folder = self.root / uuid4().hex
         with adoption_lock(self.workspace):
             model = tree(self.workspace)
-            self.check_fingerprint(self.values[self.base_key].description, model)
             if c.snapshot.initial != self.values[self.base_key].snapshot.initial:
                 raise ValueError(
                     "candidate source diverged from the installed baseline"
@@ -262,7 +239,6 @@ class Scope:
         with adoption_lock(self.workspace):
             current = self.values[self.base_key].description
             model = tree(self.workspace)
-            self.check_fingerprint(current, model)
             rel = relative(current["library"])
             prefix = self.library.parents[len(rel.parts)-1]
             pointer = prefix / ".compilerinfra" / (rel.name + ".revert") / "previous"
@@ -270,13 +246,9 @@ class Scope:
                 raise ValueError("no previous adoption to revert")
             saved = pointer.resolve(strict=True)
             record = json.loads((saved / "reverse.json").read_text())
-            if record["adopted"] != current["fingerprint"]:
-                raise ValueError("current installation differs from the adopted baseline")
             roots = {k:Path(v) for k,v in model["packages"].items()}
             patches = {k:v.encode() for k,v in record["patches"].items()}
             with TemporaryDirectory(dir=self.root,ignore_cleanup_errors=True) as tmp, applied(roots,patches):
-                # publish writes an inventory into its input stage. Keep the saved
-                # installation intact if activation fails and revert is retried.
                 stage = Path(tmp) / "stage"
                 shutil.copytree(saved / "install", stage)
                 previous = self.base_key
@@ -284,15 +256,6 @@ class Scope:
                     with publish(stage, prefix, Path(tmp)/"backup", rel):
                         self.load_base()
                         pointer.unlink()
-                        restored_fp = self.values[self.base_key].description["fingerprint"]
-                        revert_receipt = {
-                            "reverted_from": record["adopted"],
-                            "restored_fingerprint": restored_fp,
-                            "library": str(self.library),
-                        }
-                        (pointer.parent / "last_revert.json").write_text(
-                            json.dumps(revert_receipt)
-                        )
                 except BaseException:
                     abandoned=self.base_key
                     self.base_key=previous

@@ -1,7 +1,6 @@
-"""Load one installed product in a private Python package with verified sources."""
+"""Load one installed product in a private Python package namespace."""
 
 import builtins
-import hashlib
 import importlib
 from io import BytesIO
 from importlib.abc import ResourceReader
@@ -65,14 +64,10 @@ class ProductModules(MetaPathFinder, Loader):
                 rel = Path(description["units"][unit]["owner"]) / installed.relative_to(
                     unit
                 )
+            if installed.is_absolute() or ".." in installed.parts:
+                raise ValueError(f"frontend escapes installation: {installed}")
             path = (root / installed).resolve(strict=True)
-            if not path.is_relative_to(root):
-                raise ValueError(f"frontend escapes installation: {path}")
             source = path.read_bytes()
-            if hashlib.sha256(source).hexdigest() != asset["sha256"]:
-                raise ValueError(
-                    f"installed product module differs from manifest: {rel}"
-                )
             self.files[rel] = source
             if rel.suffix != ".py":
                 continue

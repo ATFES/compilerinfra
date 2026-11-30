@@ -226,6 +226,11 @@ static const char *compile(const ci_compiler *c, const char *exit,
   std::string inputHash = trace ? hash(input, size) : std::string{},
               root = inputHash;
   std::string artifactHash, packageHash;
+  auto manifestFingerprint = [&]() -> llvm::json::Value {
+    if (const auto *fp = c->manifest->get("fingerprint"))
+      return *fp;
+    return Object{};
+  };
   llvm::json::Array decisions;
   Object numericalPermissions;
   auto configuration = [&] { return Object(*c->compiler.describe().getObject("configuration")); };
@@ -270,7 +275,7 @@ static const char *compile(const ci_compiler *c, const char *exit,
                                                            {"artifact_sha256", artifactHash}, {"decisions", std::move(decisions)}}},
                                         {"numerical_permissions", std::move(numericalPermissions)},
                                         {"product_default", defaultPolicy()}, {"configuration", configuration()},
-                                        {"fingerprint", *c->manifest->get("fingerprint")},
+                                        {"fingerprint", manifestFingerprint()},
                                         {"events", std::move(log)}}));
       } else if (!failure)
         *events = copy(serialize(std::move(log)));
@@ -346,7 +351,7 @@ static const char *compile(const ci_compiler *c, const char *exit,
   if (!bytes)
     return finish(error(bytes.takeError()));
   auto buildProvenance = [&]() {
-    Object prov{{"fingerprint", *c->manifest->get("fingerprint")}};
+    Object prov{{"fingerprint", manifestFingerprint()}};
     if (auto *prod = c->manifest->getObject("product")) {
       Object p;
       if (auto name = prod->getString("name"))
@@ -369,14 +374,14 @@ static const char *compile(const ci_compiler *c, const char *exit,
         {"artifact_sha256", artifactHash},
         {"decisions", llvm::json::Array(decisions)},
         {"numerical_permissions", Object(numericalPermissions)},
-        {"fingerprint", *c->manifest->get("fingerprint")},
+        {"fingerprint", manifestFingerprint()},
         {"provenance", buildProvenance()}}));
   if (package && !through) {
     auto header = serialize(Object{{"compilation_id", id}, {"compiler_candidate", c->id},
         {"artifact_sha256", artifactHash}, {"decisions", llvm::json::Array(decisions)},
         {"numerical_permissions", Object(numericalPermissions)},
         {"root_sha256", root}, {"exit", exit}, {"configuration", configuration()},
-        {"fingerprint", *c->manifest->get("fingerprint")},
+        {"fingerprint", manifestFingerprint()},
         {"provenance", buildProvenance()}});
     auto contents = std::string("CIMEAS1\n") + llvm::utostr(header.size()) + "\n" + header;
     contents.append(bytes->data(), bytes->size());

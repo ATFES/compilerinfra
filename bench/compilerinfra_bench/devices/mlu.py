@@ -145,10 +145,10 @@ class MluDeviceAdapter(DeviceAdapter):
             "without per-process IPU%; MLU occupancy contention tracks peer context PID activity."
         )
         if not snapshot:
-            return {"contended": False, "limitations": limitation}
+            return {"warn": False, "limitations": limitation}
         after = _probe_mlu_peers(device)
         if not after:
-            return {"contended": False, "limitations": limitation}
+            return {"warn": False, "limitations": limitation}
         wall_s = max(float(after["t0"]) - float(snapshot["t0"]), 1e-6)
         wall_ticks = max(wall_s * int(snapshot["clk_tck"]), 1.0)
         before_peers: dict[int, int | None] = snapshot["peers"]
@@ -163,9 +163,8 @@ class MluDeviceAdapter(DeviceAdapter):
                 dt = max(0, t_after - t_before)
                 if dt >= 3 and (dt / wall_ticks) >= 0.10:
                     active_peers.append(f"pid={pid}(cpu_ticks={dt})")
-        contended = bool(active_peers)
         return {
-            "contended": contended,
+            "warn": bool(active_peers),
             "card": after["card"],
             "mlu_util_before": snapshot["mlu_util"],
             "mlu_util_after": after["mlu_util"],
@@ -196,9 +195,7 @@ class MluDeviceAdapter(DeviceAdapter):
             lib = _load_cnrt()
             cnrt_info: dict[str, Any] = {"available": True}
             if getattr(lib, "_name", None) and os.path.isfile(lib._name):
-                resolved = Path(lib._name).resolve()
-                cnrt_info["path"] = str(resolved)
-                cnrt_info["mtime_ns"] = int(resolved.stat().st_mtime_ns)
+                cnrt_info["path"] = str(Path(lib._name).resolve())
             out["cnrt"] = cnrt_info
         except Exception as exc:
             out["cnrt"] = {"available": False, "error": str(exc)}

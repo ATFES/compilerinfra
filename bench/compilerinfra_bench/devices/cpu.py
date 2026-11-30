@@ -361,11 +361,11 @@ class CpuDeviceAdapter(DeviceAdapter):
 
     def end_occupancy_probe(self, device: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
         if not snapshot:
-            return {"contended": False}
+            return {"warn": False}
         cpus = list(snapshot["cpus"])
         ticks = _read_linux_cpu_ticks(set(cpus))
         if ticks is None:
-            return {"contended": False}
+            return {"warn": False}
         t1 = time.perf_counter()
         busy1, _, self1 = ticks
         d_busy = max(0, busy1 - int(snapshot["busy_ticks"]))
@@ -374,10 +374,10 @@ class CpuDeviceAdapter(DeviceAdapter):
         wall_s = max(t1 - float(snapshot["t0"]), 1e-6)
         wall_ticks = max(wall_s * int(snapshot["clk_tck"]), 1.0)
         ext_core_equiv = d_ext / wall_ticks
-        contended = bool(d_ext >= 3 and ext_core_equiv >= 0.25)
+        warn = bool(d_ext >= 3 and ext_core_equiv >= 0.25)
         core_desc = f"{cpus[0]}..{cpus[-1]}" if len(cpus) > 1 and cpus == list(range(cpus[0], cpus[-1] + 1)) else ",".join(map(str, cpus[:8]))
         return {
-            "contended": contended,
+            "warn": warn,
             "cpus": cpus,
             "busy_ticks": d_busy,
             "self_ticks": d_self,
@@ -387,7 +387,7 @@ class CpuDeviceAdapter(DeviceAdapter):
             "reason": (
                 f"external processes on timed CPUs ({core_desc}) consumed {d_ext} ticks "
                 f"({ext_core_equiv * 100:.1f}% of a core during {wall_s * 1000.0:.1f} ms)"
-                if contended
+                if warn
                 else ""
             ),
         }
