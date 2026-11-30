@@ -309,10 +309,29 @@ def _read_linux_cpu_ticks(cpus: set[int]) -> tuple[int, int, int] | None:
         return None
 
 
+def _has_dual_openmp_runtimes() -> bool:
+    """Return True when both GNU (`libgomp`) and Intel/LLVM (`libiomp5`/`libomp`) OpenMP are mapped."""
+    if not os.path.isfile("/proc/self/maps"):
+        return False
+    try:
+        with open("/proc/self/maps", "r", encoding="utf-8", errors="replace") as f:
+            maps = f.read()
+        return "libgomp" in maps and ("libiomp5" in maps or "libomp." in maps)
+    except OSError:
+        return False
+
+
 class CpuDeviceAdapter(DeviceAdapter):
     kind = "cpu"
     exclusive_methods = ()
     default_operator_method = None
+
+    def quiesce_before_timing(self, device: str) -> None:
+        if _has_dual_openmp_runtimes():
+            raw_bt = os.environ.get("KMP_BLOCKTIME", "200").strip()
+            block_ms = int(raw_bt) if raw_bt.isdigit() else 200
+            if block_ms > 0:
+                time.sleep(min(block_ms, 500) / 1000.0 + 0.02)
 
     def shared_lock_names(self, device: str) -> tuple[str, ...]:
         arch = platform.machine()

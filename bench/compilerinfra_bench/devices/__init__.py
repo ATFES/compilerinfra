@@ -37,6 +37,9 @@ class DeviceAdapter:
     def enter_window(self, device: str):
         yield
 
+    def quiesce_before_timing(self, device: str) -> None:
+        pass
+
     def shared_lock_names(self, device: str) -> tuple[str, ...]:
         return ()
 

@@ -459,6 +459,12 @@ def execute_timed_stages(
         busy_error=busy_error,
         acquire_shared_locks=bool(settings.enabled),
     ):
+        if settings.enabled:
+            from .devices import find_device_adapter
+
+            adapter = find_device_adapter(call.device)
+            if adapter is not None:
+                adapter.quiesce_before_timing(call.device)
         if on_stage:
             on_stage("first_call")
         reset_call(call)
