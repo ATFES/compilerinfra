@@ -1,0 +1,71 @@
+name: Release Python Packages
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish built distributions to PyPI'
+        type: boolean
+        default: false
+      auth_method:
+        description: 'PyPI authentication method (oidc Trusted Publisher or PYPI_API_TOKEN secret)'
+        type: choice
+        options:
+          - oidc
+          - token
+        default: oidc
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip build twine
+      - name: Build pure-Python release wheels and sdists
+        env:
+          CI_RELEASE_BUILD: '1'
+        run: |
+          mkdir -p dist
+          for pkg in python bench agent; do
+            python -m build "$pkg" --outdir dist
+          done
+          twine check dist/*
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compilerinfra-dist
+          path: dist/*
+
+  publish:
+    needs: build
+    if: (github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'push' && vars.PYPI_PUBLISH_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: compilerinfra-dist
+          path: dist
+      - name: Publish to PyPI via Trusted Publisher (OIDC)
+        if: ${{ (inputs.auth_method || 'oidc') == 'oidc' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+      - name: Publish to PyPI via API token fallback
+        if: ${{ inputs.auth_method == 'token' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          password: ${{ secrets.PYPI_API_TOKEN }}
