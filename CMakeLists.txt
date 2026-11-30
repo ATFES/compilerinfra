@@ -42,6 +42,9 @@ add_library(CompilerInfraCore STATIC lib/Assembly.cpp lib/Contract.cpp lib/Cost.
 add_library(CompilerInfra::Core ALIAS CompilerInfraCore)
 set_target_properties(CompilerInfraCore PROPERTIES EXPORT_NAME Core POSITION_INDEPENDENT_CODE ON)
 target_compile_features(CompilerInfraCore PUBLIC cxx_std_17)
+if(NOT LLVM_ENABLE_RTTI)
+  target_compile_options(CompilerInfraCore PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>")
+endif()
 target_include_directories(CompilerInfraCore PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
@@ -86,6 +89,9 @@ set_target_properties(CompilerInfraRuntime PROPERTIES EXPORT_NAME Runtime)
 target_include_directories(CompilerInfraRuntime INTERFACE
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+if(NOT LLVM_ENABLE_RTTI)
+  target_compile_options(CompilerInfraRuntime INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>")
+endif()
 
 # Host-side action transport is separate from the offline JIT runtime.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
