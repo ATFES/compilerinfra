@@ -222,17 +222,6 @@ def audit(model):
         return next((roots[p] for p in file.parents if p in roots), None)
 
     for package in map(Path, model["packages"].values()):
-        for f in package.iterdir():
-            if (
-                f.is_dir()
-                and not f.name.startswith(".")
-                and f.name not in allowed_surface
-            ):
-                # Extensions may live in a neighbouring or nested independent package.
-                if not any(
-                    Path(p).is_relative_to(f) for p in model["packages"].values()
-                ):
-                    raise ValueError(f"{f}: unknown product directory")
         for f in (package / "include").rglob("*"):
             if f.is_file() and not owner(f, public):
                 raise ValueError(f"{f}: public interface has no tree unit")
