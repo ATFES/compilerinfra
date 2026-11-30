@@ -9,7 +9,7 @@ import sys
 # Installed next to the SDK hook, also usable from the source SDK.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "python"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-from compilerinfra.tree import AREAS, provenance, sdk_provenance, tree, write
+from compilerinfra.tree import AREAS, package_version, provenance, sdk_provenance, tree, write
 
 
 def ident(key):
@@ -119,6 +119,9 @@ def generated(model, out):
             except UnicodeDecodeError:
                 continue
             model["kernel_sources"][asset["path"]] = content
+    root_pkg = Path(model["packages"]["."])
+    model["product"]["release_version"] = model["product"]["version"]
+    model["product"]["version"] = package_version(model["product"]["version"], root_pkg)
     model["fingerprint"] = provenance(model)
     model["compilerinfra_provenance"] = sdk_provenance()
     model["library"] = (out / "library.path").read_text().strip()

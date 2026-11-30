@@ -7,6 +7,8 @@ from .observations import Observations
 from .tree import sdk_provenance
 from pathlib import Path
 
+__version__ = str(sdk_provenance().get("version", "0.6.0"))
+
 
 class Buffer(C.Structure):
     _fields_ = [("data", C.c_void_p), ("size", C.c_size_t)]

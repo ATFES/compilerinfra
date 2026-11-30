@@ -111,6 +111,61 @@ def fingerprint(root):
     return {"revision": rev, "changes": digest.hexdigest()}
 
 
+def package_version(base_version: str, root: Path) -> str:
+    """Return a monotonic PEP 440 version (`<base>+<count>.g<sha8>[.d<hash8>]`)."""
+    root = Path(root).resolve()
+    pkg_info = root / "PKG-INFO"
+    if not (root / ".git").exists() and pkg_info.is_file():
+        m = re.search(
+            r"(?m)^Version:\s*(\S+)\s*$",
+            pkg_info.read_text(encoding="utf-8", errors="replace"),
+        )
+        if m and m.group(1) != base_version:
+            return m.group(1)
+        fp = fingerprint(root)
+        return f"{base_version}+sdist.{fp['changes'][:8]}"
+    try:
+        top = Path(
+            os.fsdecode(
+                subprocess.check_output(
+                    ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+            )
+        ).resolve()
+        if top == root:
+            count_proc = subprocess.run(
+                ["git", "-C", str(root), "rev-list", "--count", "HEAD"],
+                capture_output=True,
+                text=True,
+            )
+            count = count_proc.stdout.strip() if count_proc.returncode == 0 else "0"
+            sha_proc = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "--short=8", "HEAD"],
+                capture_output=True,
+                text=True,
+            )
+            sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else "unborn"
+            diff = (
+                subprocess.check_output(
+                    ["git", "-C", str(root), "diff", "--no-ext-diff", "--binary", "HEAD", "--"],
+                    stderr=subprocess.DEVNULL,
+                )
+                if sha != "unborn"
+                else b"unborn"
+            )
+            untracked = subprocess.check_output(
+                ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"],
+                stderr=subprocess.DEVNULL,
+            )
+            dirty = f".d{fingerprint(root)['changes'][:8]}" if (diff or untracked) else ""
+            if count.isdigit() and sha:
+                return f"{base_version}+{count}.g{sha}{dirty}"
+    except Exception:
+        pass
+    return base_version
+
+
 def tree(root, complete=True, extension_roots=None):
     root = Path(root).resolve()
     product = read(root / "product.json")
@@ -389,33 +444,46 @@ def sdk_provenance(sdk_root=None):
     if sdk_root is not None:
         root = Path(sdk_root).resolve()
         if (root / ".git").exists() or (root / "PKG-INFO").is_file():
-            return {"version": SDK_VERSION, **fingerprint(root)}
+            return {
+                "version": package_version(SDK_VERSION, root),
+                "sdk_version": SDK_VERSION,
+                **fingerprint(root),
+            }
     repo_root = here.parents[2]
     if (repo_root / "CMakeLists.txt").is_file() and (repo_root / ".git").exists():
         try:
-            return {"version": SDK_VERSION, "path": str(here.parent), **fingerprint(repo_root)}
+            return {
+                "version": package_version(SDK_VERSION, repo_root),
+                "sdk_version": SDK_VERSION,
+                "path": str(here.parent),
+                **fingerprint(repo_root),
+            }
         except Exception:
             pass
     embedded = here.with_name("provenance.json")
     if embedded.is_file():
         data = read(embedded)
         if isinstance(data, dict):
-            return {"version": SDK_VERSION, "path": str(here.parent), **data}
+            return {"version": SDK_VERSION, "sdk_version": SDK_VERSION, "path": str(here.parent), **data}
     try:
         from importlib.metadata import distribution
 
         dist = distribution("compilerinfra")
+        ver = dist.version or SDK_VERSION
+        out = {"version": ver, "sdk_version": SDK_VERSION, "path": str(here.parent)}
+        m_rev = re.search(r"\+\d+\.g([0-9a-f]{7,40})(?:\.|$)", ver)
+        if m_rev and ".d" not in ver.partition("+")[2]:
+            out["revision"] = m_rev.group(1)
         direct = dist.read_text("direct_url.json")
         if direct:
             info = json.loads(direct)
-            out = {"version": SDK_VERSION, "path": str(here.parent)}
             vcs = info.get("vcs_info") or {}
             if vcs.get("commit_id"):
                 out["revision"] = str(vcs["commit_id"])
             arch = (info.get("archive_info") or {}).get("hashes") or {}
             if arch.get("sha256"):
                 out["sha256"] = str(arch["sha256"])
-            return out
+        return out
     except Exception:
         pass
-    return {"version": SDK_VERSION, "path": str(here.parent)}
+    return {"version": SDK_VERSION, "sdk_version": SDK_VERSION, "path": str(here.parent)}

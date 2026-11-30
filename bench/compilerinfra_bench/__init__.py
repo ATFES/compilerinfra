@@ -59,7 +59,12 @@ from .timing import (
     write_calibration_profile,
 )
 
-__version__ = "0.6.0"
+try:
+    from importlib.metadata import version as _pkg_version
+
+    __version__ = _pkg_version("compilerinfra-bench")
+except Exception:
+    __version__ = "0.6.0"
 
 __all__ = [
     "DeviceAdapter",

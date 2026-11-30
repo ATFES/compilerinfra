@@ -15,6 +15,7 @@ from importlib.metadata import PackageNotFoundError, distribution
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Any, Mapping
@@ -105,6 +106,9 @@ def distribution_provenance(dist_name: str) -> dict[str, Any]:
     except PackageNotFoundError:
         return {}
     out: dict[str, Any] = {"version": dist.version}
+    m_rev = re.search(r"(?:\+|\.)\d+\.g([0-9a-f]{7,40})(?:\.|$)", dist.version or "")
+    if m_rev and ".d" not in (dist.version or "").partition("+")[2]:
+        out["revision"] = m_rev.group(1)
     raw = dist.read_text("direct_url.json")
     if raw:
         try:
@@ -200,6 +204,15 @@ def _revisions_match(actual: str, expected: str) -> bool:
     if a == "unborn" or b == "unborn":
         return a == b
     return a == b or (len(a) >= 7 and len(b) >= 7 and (a.startswith(b) or b.startswith(a)))
+
+
+def _versions_match(actual: str, expected: str) -> bool:
+    a, b = actual.strip(), expected.strip()
+    if not a or not b or a == b:
+        return True
+    if "+" not in b and "+" in a:
+        return a.partition("+")[0] == b
+    return False
 
 
 def _digests_match(actual: str, expected: str) -> bool:
@@ -351,7 +364,7 @@ def evaluate_provenance(
 
         actual_ver = comp.get("version")
         exp_ver = comp.get("expected_version")
-        if isinstance(actual_ver, str) and isinstance(exp_ver, str) and actual_ver != exp_ver:
+        if isinstance(actual_ver, str) and isinstance(exp_ver, str) and not _versions_match(actual_ver, exp_ver):
             mismatches.append(
                 ProvenanceMismatch(
                     component=label,
