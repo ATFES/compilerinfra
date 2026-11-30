@@ -47,10 +47,16 @@ from .providers import (
 )
 from .registry import SuiteRegistry, WorkloadDeclaration
 from .timing import (
+    ContentionReport,
     DeviceBusyError,
+    IQR_GROSS_REL_THRESHOLD,
+    IQR_WARN_REL_THRESHOLD,
     LatencyComparison,
+    ROUND_DRIFT_REL_THRESHOLD,
     compare_latency,
     device_window,
+    evaluate_contention,
+    evaluate_round_dispersion,
     execute_timed_stages,
     fit_linear_transfer,
     measure_call,
@@ -67,9 +73,12 @@ except Exception:
     __version__ = "0.6.0"
 
 __all__ = [
+    "ContentionReport",
     "DeviceAdapter",
     "DeviceBusyError",
     "ExitSpec",
+    "IQR_GROSS_REL_THRESHOLD",
+    "IQR_WARN_REL_THRESHOLD",
     "IndexLookupSpec",
     "LatencyComparison",
     "NativeSequence",
@@ -78,6 +87,7 @@ __all__ = [
     "ProvenanceReport",
     "ProviderClaim",
     "ProviderRegistry",
+    "ROUND_DRIFT_REL_THRESHOLD",
     "ReferenceProvider",
     "SemanticTier",
     "SentinelGuard",
@@ -95,8 +105,10 @@ __all__ = [
     "discover_product_exits",
     "discover_providers",
     "distribution_provenance",
+    "evaluate_contention",
     "evaluate_outputs",
     "evaluate_provenance",
+    "evaluate_round_dispersion",
     "execute_timed_stages",
     "file_provenance",
     "find_device_adapter",

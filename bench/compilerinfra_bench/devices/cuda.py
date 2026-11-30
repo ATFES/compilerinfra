@@ -5,7 +5,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 import gc
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import time
 from typing import Any, Callable
 
@@ -94,10 +97,124 @@ def _measure_graph(call: Any, settings: Any, flush: Callable[[], Any], torch_mod
     return values
 
 
+def _read_pid_ticks(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            raw = f.read()
+        rparen = raw.rfind(b")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2 :].split()
+        return int(fields[11]) + int(fields[12])
+    except Exception:
+        return None
+
+
+def _probe_cuda_peers(device: str) -> dict[str, Any] | None:
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        import torch
+
+        props = torch.cuda.get_device_properties(device)
+        target_id = f"GPU-{props.uuid}" if getattr(props, "uuid", None) else str(torch.cuda.current_device())
+        util_out = subprocess.check_output(
+            [smi, "-i", target_id, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        ).strip()
+        gpu_util = int(util_out.splitlines()[0].strip()) if util_out and util_out.splitlines()[0].strip().isdigit() else 0
+        pmon_out = subprocess.check_output(
+            [smi, "pmon", "-i", target_id, "-c", "1"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        self_pid = os.getpid()
+        peers: dict[int, dict[str, Any]] = {}
+        for line in pmon_out.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split()
+            if len(parts) < 3 or not parts[1].isdigit():
+                continue
+            pid = int(parts[1])
+            ptype = parts[2]
+            # Filter strictly to pure compute ('C') contexts, excluding X11/Wayland/NVENC ('G'/'C+G').
+            if pid == self_pid or ptype != "C":
+                continue
+            cmd = parts[-1] if len(parts) >= 9 else "unknown"
+            sm_pct = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else None
+            peers[pid] = {"cmd": cmd, "sm_pct": sm_pct, "ticks": _read_pid_ticks(pid)}
+        clk_tck = int(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
+        return {
+            "target_id": target_id,
+            "gpu_util": gpu_util,
+            "peers": peers,
+            "clk_tck": max(clk_tck, 1),
+            "t0": time.perf_counter(),
+        }
+    except Exception:
+        return None
+
+
 class CudaDeviceAdapter(DeviceAdapter):
     kind = "cuda"
     exclusive_methods = ("cuda_graph", "cuda_event")
     default_operator_method = "cuda_graph"
+
+    def begin_occupancy_probe(self, device: str) -> dict[str, Any] | None:
+        return _probe_cuda_peers(device)
+
+    def end_occupancy_probe(self, device: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+        limitation = (
+            "GeForce drivers report '-' for per-process pmon SM%; CUDA contention combines "
+            "pure-compute ('C') peer PID activity and synchronized idle-stream GPU utilization."
+        )
+        if not snapshot:
+            return {"contended": False, "limitations": limitation}
+        after = _probe_cuda_peers(device)
+        if not after:
+            return {"contended": False, "limitations": limitation}
+        wall_s = max(float(after["t0"]) - float(snapshot["t0"]), 1e-6)
+        wall_ticks = max(wall_s * int(snapshot["clk_tck"]), 1.0)
+        before_peers: dict[int, dict[str, Any]] = snapshot["peers"]
+        after_peers: dict[int, dict[str, Any]] = after["peers"]
+        active_peers: list[str] = []
+        for pid, info in after_peers.items():
+            if info.get("sm_pct") is not None and info["sm_pct"] >= 10:
+                active_peers.append(f"pid={pid}({info['cmd']},sm={info['sm_pct']}%)")
+                continue
+            if pid not in before_peers:
+                active_peers.append(f"pid={pid}({info['cmd']},new_compute_context)")
+                continue
+            t_before = before_peers[pid].get("ticks")
+            t_after = info.get("ticks")
+            if isinstance(t_before, int) and isinstance(t_after, int):
+                dt = max(0, t_after - t_before)
+                if dt >= 3 and (dt / wall_ticks) >= 0.10:
+                    active_peers.append(f"pid={pid}({info['cmd']},cpu_ticks={dt})")
+        idle_busy = int(snapshot["gpu_util"]) >= 25 and int(after["gpu_util"]) >= 25 and bool(after_peers)
+        contended = bool(active_peers or idle_busy)
+        reasons = []
+        if active_peers:
+            reasons.append("active peer CUDA compute process: " + ", ".join(active_peers))
+        if idle_busy:
+            reasons.append(
+                f"GPU utilization remained high while stream synchronized ({snapshot['gpu_util']}% -> {after['gpu_util']}%)"
+            )
+        return {
+            "contended": contended,
+            "gpu_util_before": snapshot["gpu_util"],
+            "gpu_util_after": after["gpu_util"],
+            "peer_compute_pids": sorted(after_peers),
+            "active_peers": active_peers,
+            "limitations": limitation,
+            "reason": "; ".join(reasons),
+        }
 
     @contextmanager
     def enter_window(self, device: str):

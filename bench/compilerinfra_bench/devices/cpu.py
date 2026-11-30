@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes as ct
 import os
 from pathlib import Path
+import platform
 import shlex
 import shutil
 import subprocess
@@ -239,10 +240,98 @@ extern "C" double measure(Call* calls, size_t count, Fill* fills, int32_t* statu
         shutil.rmtree(self.directory, ignore_errors=True)
 
 
+def _read_linux_cpu_ticks(cpus: set[int]) -> tuple[int, int, int] | None:
+    """Return `(busy_ticks_on_cpus, idle_ticks_on_cpus, self_process_ticks)` from `/proc`."""
+    if not (os.path.isfile("/proc/stat") and os.path.isfile("/proc/self/stat")):
+        return None
+    try:
+        busy = idle = 0
+        with open("/proc/stat", "rb") as f:
+            for line in f:
+                if not line.startswith(b"cpu") or line.startswith(b"cpu "):
+                    continue
+                parts = line.split()
+                cid = int(parts[0][3:])
+                if cid in cpus:
+                    vals = [int(x) for x in parts[1:]]
+                    idle += vals[3] + (vals[4] if len(vals) > 4 else 0)
+                    busy += vals[0] + vals[1] + vals[2] + sum(vals[5:8])
+        with open("/proc/self/stat", "rb") as f:
+            raw = f.read()
+        rparen = raw.rfind(b")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2 :].split()
+        # utime(14) + stime(15) + cutime(16) + cstime(17) -> 0-based after state(3): indices 11..14
+        self_ticks = int(fields[11]) + int(fields[12]) + int(fields[13]) + int(fields[14])
+        return busy, idle, self_ticks
+    except Exception:
+        return None
+
+
 class CpuDeviceAdapter(DeviceAdapter):
     kind = "cpu"
     exclusive_methods = ()
     default_operator_method = None
+
+    def shared_lock_names(self, device: str) -> tuple[str, ...]:
+        arch = platform.machine()
+        if arch in ("x86_64", "AMD64"):
+            return ("x86.lock",)
+        if arch == "riscv64":
+            return ("rvv.lock",)
+        return (f"cpu-{arch}.lock",)
+
+    def begin_occupancy_probe(self, device: str) -> dict[str, Any] | None:
+        if not hasattr(os, "sched_getaffinity"):
+            return None
+        cpus = sorted(os.sched_getaffinity(0))
+        ticks = _read_linux_cpu_ticks(set(cpus))
+        if ticks is None:
+            return None
+        busy, idle, self_ticks = ticks
+        clk_tck = int(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
+        return {
+            "cpus": cpus,
+            "busy_ticks": busy,
+            "idle_ticks": idle,
+            "self_ticks": self_ticks,
+            "clk_tck": max(clk_tck, 1),
+            "t0": time.perf_counter(),
+        }
+
+    def end_occupancy_probe(self, device: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+        if not snapshot:
+            return {"contended": False}
+        cpus = list(snapshot["cpus"])
+        ticks = _read_linux_cpu_ticks(set(cpus))
+        if ticks is None:
+            return {"contended": False}
+        t1 = time.perf_counter()
+        busy1, _, self1 = ticks
+        d_busy = max(0, busy1 - int(snapshot["busy_ticks"]))
+        d_self = max(0, self1 - int(snapshot["self_ticks"]))
+        d_ext = max(0, d_busy - d_self)
+        wall_s = max(t1 - float(snapshot["t0"]), 1e-6)
+        wall_ticks = max(wall_s * int(snapshot["clk_tck"]), 1.0)
+        ext_core_equiv = d_ext / wall_ticks
+        contended = bool(d_ext >= 3 and ext_core_equiv >= 0.25)
+        core_desc = f"{cpus[0]}..{cpus[-1]}" if len(cpus) > 1 and cpus == list(range(cpus[0], cpus[-1] + 1)) else ",".join(map(str, cpus[:8]))
+        return {
+            "contended": contended,
+            "cpus": cpus,
+            "busy_ticks": d_busy,
+            "self_ticks": d_self,
+            "external_ticks": d_ext,
+            "wall_ms": round(wall_s * 1000.0, 3),
+            "external_core_equiv": round(ext_core_equiv, 4),
+            "reason": (
+                f"external processes on timed CPUs ({core_desc}) consumed {d_ext} ticks "
+                f"({ext_core_equiv * 100:.1f}% of a core during {wall_s * 1000.0:.1f} ms)"
+                if contended
+                else ""
+            ),
+        }
 
     def attach_call(
         self,

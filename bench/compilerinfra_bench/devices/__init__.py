@@ -37,6 +37,15 @@ class DeviceAdapter:
     def enter_window(self, device: str):
         yield
 
+    def shared_lock_names(self, device: str) -> tuple[str, ...]:
+        return ()
+
+    def begin_occupancy_probe(self, device: str) -> dict[str, Any] | None:
+        return None
+
+    def end_occupancy_probe(self, device: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+        return {"contended": False}
+
     def synchronize(self, call: Any) -> None:
         pass
 

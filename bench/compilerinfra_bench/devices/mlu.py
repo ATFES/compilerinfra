@@ -5,6 +5,10 @@ from __future__ import annotations
 import ctypes as C
 import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
 from types import SimpleNamespace
 from typing import Any, Callable
 
@@ -64,10 +68,103 @@ def cnrt_timer(
             invoke("cnrtNotifierDestroy", mark)
 
 
+def _read_pid_ticks(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            raw = f.read()
+        rparen = raw.rfind(b")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2 :].split()
+        return int(fields[11]) + int(fields[12])
+    except Exception:
+        return None
+
+
+def _probe_mlu_peers(device: str) -> dict[str, Any] | None:
+    cnmon = shutil.which("cnmon") or "/usr/local/neuware/bin/cnmon"
+    if not os.path.isfile(cnmon):
+        return None
+    try:
+        local_idx = int(device.split(":")[-1]) if ":" in device and device.split(":")[-1].isdigit() else 0
+        vis = os.environ.get("MLU_VISIBLE_DEVICES", "").strip()
+        if vis:
+            vis_list = [int(x) for x in vis.split(",") if x.strip().isdigit()]
+            card = vis_list[local_idx] if local_idx < len(vis_list) else local_idx
+        else:
+            card = local_idx
+        out = subprocess.check_output([cnmon, "info", "-c", str(card), "-u"], stderr=subprocess.DEVNULL, text=True, timeout=2)
+        m_avg = re.search(r"MLU Average\s*:\s*(\d+)\s*%", out)
+        mlu_util = int(m_avg.group(1)) if m_avg else 0
+        self_pid = os.getpid()
+        peers: dict[int, int | None] = {}
+        for m_pid in re.finditer(r"PID\s*:\s*(\d+)", out):
+            pid = int(m_pid.group(1))
+            if pid != self_pid:
+                peers[pid] = _read_pid_ticks(pid)
+        clk_tck = int(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
+        return {
+            "card": card,
+            "mlu_util": mlu_util,
+            "peers": peers,
+            "clk_tck": max(clk_tck, 1),
+            "t0": time.perf_counter(),
+        }
+    except Exception:
+        return None
+
+
 class MluDeviceAdapter(DeviceAdapter):
     kind = "mlu"
     exclusive_methods = ()
     default_operator_method = None
+
+    def begin_occupancy_probe(self, device: str) -> dict[str, Any] | None:
+        return _probe_mlu_peers(device)
+
+    def end_occupancy_probe(self, device: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
+        limitation = (
+            "cnmon reports card-level MLU utilization and context PIDs without per-process IPU%; "
+            "MLU contention combines peer PID CPU activity and synchronized idle-stream utilization."
+        )
+        if not snapshot:
+            return {"contended": False, "limitations": limitation}
+        after = _probe_mlu_peers(device)
+        if not after:
+            return {"contended": False, "limitations": limitation}
+        wall_s = max(float(after["t0"]) - float(snapshot["t0"]), 1e-6)
+        wall_ticks = max(wall_s * int(snapshot["clk_tck"]), 1.0)
+        before_peers: dict[int, int | None] = snapshot["peers"]
+        after_peers: dict[int, int | None] = after["peers"]
+        active_peers: list[str] = []
+        for pid, t_after in after_peers.items():
+            if pid not in before_peers:
+                active_peers.append(f"pid={pid}(new_mlu_context)")
+                continue
+            t_before = before_peers[pid]
+            if isinstance(t_before, int) and isinstance(t_after, int):
+                dt = max(0, t_after - t_before)
+                if dt >= 3 and (dt / wall_ticks) >= 0.10:
+                    active_peers.append(f"pid={pid}(cpu_ticks={dt})")
+        idle_busy = int(snapshot["mlu_util"]) >= 25 and int(after["mlu_util"]) >= 25 and bool(after_peers)
+        contended = bool(active_peers or idle_busy)
+        reasons = []
+        if active_peers:
+            reasons.append("active peer MLU process: " + ", ".join(active_peers))
+        if idle_busy:
+            reasons.append(
+                f"MLU utilization remained high while stream synchronized ({snapshot['mlu_util']}% -> {after['mlu_util']}%)"
+            )
+        return {
+            "contended": contended,
+            "card": after["card"],
+            "mlu_util_before": snapshot["mlu_util"],
+            "mlu_util_after": after["mlu_util"],
+            "peer_mlu_pids": sorted(after_peers),
+            "active_peers": active_peers,
+            "limitations": limitation,
+            "reason": "; ".join(reasons),
+        }
 
     def supports_prebound_dtype(self, dtype: str) -> bool:
         return dtype != "f8e4m3fn"

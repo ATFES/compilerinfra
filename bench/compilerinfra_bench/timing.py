@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 import fcntl
 import json
 import math
+import os
 from pathlib import Path
 import re
 import statistics
@@ -14,8 +15,136 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 
+# Upstream dispersion thresholds:
+# - PyTorch `torch.utils.benchmark.utils.common.Measurement`
+#   (`_IQR_WARN_THRESHOLD = 0.1`, `_IQR_GROSS_WARN_THRESHOLD = 0.25`:
+#   "This suggests significant environmental influence.")
+# - `pyperf` (`Benchmark.is_significant` / `warn_if_significant`: stdev/mean >= 0.10).
+IQR_WARN_REL_THRESHOLD = 0.10
+IQR_GROSS_REL_THRESHOLD = 0.25
+IQR_MIN_QUANTIZATION_MS = 0.020
+ROUND_DRIFT_REL_THRESHOLD = 0.25
+ROUND_DRIFT_MIN_MS = 0.050
+
+
 class DeviceBusyError(RuntimeError):
     """Raised when a non-blocking flock indicates another process owns the target device."""
+
+
+@dataclass(frozen=True)
+class ContentionReport:
+    contended: bool
+    warn: bool
+    median_ms: float
+    iqr_ms: float
+    rel_iqr: float
+    dispersion_contended: bool
+    occupancy_contended: bool
+    reasons: tuple[str, ...]
+    occupancy: dict[str, Any]
+    threshold_source: str = (
+        "torch.utils.benchmark.utils.common.Measurement "
+        "(_IQR_WARN_THRESHOLD=0.10, _IQR_GROSS_WARN_THRESHOLD=0.25); pyperf (stdev/mean>=0.10)"
+    )
+
+    @property
+    def summary(self) -> str:
+        return "; ".join(self.reasons) if self.reasons else "clean"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "contended": self.contended,
+            "warn": self.warn,
+            "median_ms": self.median_ms,
+            "iqr_ms": self.iqr_ms,
+            "rel_iqr": self.rel_iqr,
+            "dispersion_contended": self.dispersion_contended,
+            "occupancy_contended": self.occupancy_contended,
+            "reasons": list(self.reasons),
+            "summary": self.summary,
+            "occupancy": dict(self.occupancy),
+            "threshold_source": self.threshold_source,
+        }
+
+
+def evaluate_contention(
+    samples_ms: Sequence[float],
+    *,
+    occupancy: Mapping[str, Any] | None = None,
+    warn_rel_iqr: float = IQR_WARN_REL_THRESHOLD,
+    gross_rel_iqr: float = IQR_GROSS_REL_THRESHOLD,
+    min_iqr_ms: float = IQR_MIN_QUANTIZATION_MS,
+) -> ContentionReport:
+    """Combine within-run relative IQR dispersion and device external occupancy signals."""
+    vals = [float(x) for x in samples_ms if math.isfinite(x) and x > 0]
+    if len(vals) >= 4:
+        q25, med, q75 = statistics.quantiles(vals, n=4, method="inclusive")
+        iqr = max(0.0, q75 - q25)
+        rel_iqr = iqr / med if med > 0 else 0.0
+    elif vals:
+        med = float(statistics.median(vals))
+        iqr = 0.0
+        rel_iqr = 0.0
+    else:
+        med = iqr = rel_iqr = 0.0
+
+    disp_contended = bool(len(vals) >= 4 and rel_iqr >= gross_rel_iqr and iqr >= min_iqr_ms)
+    disp_warn = bool(len(vals) >= 4 and rel_iqr >= warn_rel_iqr and iqr >= min_iqr_ms * 0.5)
+    occ_dict = dict(occupancy) if occupancy else {}
+    occ_contended = bool(occ_dict.get("contended"))
+
+    reasons: list[str] = []
+    if occ_contended:
+        reasons.append(str(occ_dict.get("reason") or "external occupancy detected on timed device"))
+    if disp_contended:
+        reasons.append(
+            f"sample dispersion IQR/median={rel_iqr * 100:.1f}% (IQR={iqr:.4g} ms, median={med:.4g} ms) "
+            f">= {gross_rel_iqr * 100:.0f}% gross threshold"
+        )
+    contended = bool(occ_contended or disp_contended)
+    return ContentionReport(
+        contended=contended,
+        warn=bool(contended or disp_warn),
+        median_ms=med,
+        iqr_ms=iqr,
+        rel_iqr=rel_iqr,
+        dispersion_contended=disp_contended,
+        occupancy_contended=occ_contended,
+        reasons=tuple(reasons),
+        occupancy=occ_dict,
+    )
+
+
+def evaluate_round_dispersion(
+    rounds_samples: Sequence[Sequence[float]],
+    *,
+    max_median_drift: float = ROUND_DRIFT_REL_THRESHOLD,
+    min_drift_ms: float = ROUND_DRIFT_MIN_MS,
+) -> dict[str, Any]:
+    """Detect cross-round median jumps (e.g. 7.02 ms -> 15.84 ms) across repeated measurement rounds."""
+    medians = [
+        float(statistics.median(r))
+        for r in rounds_samples
+        if r and all(math.isfinite(x) and x > 0 for x in r)
+    ]
+    if len(medians) < 2:
+        return {"contended": False, "medians": medians, "rel_drift": 0.0, "reason": ""}
+    lo, hi = min(medians), max(medians)
+    abs_drift = hi - lo
+    rel_drift = abs_drift / lo if lo > 0 else 0.0
+    contended = bool(rel_drift >= max_median_drift and abs_drift >= min_drift_ms)
+    return {
+        "contended": contended,
+        "medians": medians,
+        "rel_drift": rel_drift,
+        "abs_drift": abs_drift,
+        "reason": (
+            f"cross-round median drift {rel_drift * 100:.1f}% ({lo:.4g} -> {hi:.4g}) "
+            f">= {max_median_drift * 100:.0f}% threshold"
+            if contended
+            else ""
+        ),
+    }
 
 
 @dataclass(frozen=True)
@@ -103,12 +232,74 @@ def synchronize_call(call: Any) -> None:
         adapter.synchronize(call)
 
 
+def _process_holds_flock(path: Path) -> bool:
+    """Return True if an open file descriptor in this process already holds a flock on `path`."""
+    if not (os.path.isdir("/proc/self/fd") and os.path.isdir("/proc/self/fdinfo")):
+        return False
+    try:
+        target = path.stat()
+    except OSError:
+        return False
+    try:
+        for fd_name in os.listdir("/proc/self/fd"):
+            if not fd_name.isdigit():
+                continue
+            try:
+                st = os.stat(f"/proc/self/fd/{fd_name}")
+                if (st.st_dev, st.st_ino) != (target.st_dev, target.st_ino):
+                    continue
+                with open(f"/proc/self/fdinfo/{fd_name}", "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if line.startswith("lock:") and "FLOCK" in line:
+                            return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def _discover_shared_lock_dir(lock_dir: Path) -> Path | None:
+    """Locate workspace-wide `.work/locks` (respecting `COMPILERINFRA_BENCH_LOCK_DIR` and git worktrees)."""
+    configured = os.environ.get("COMPILERINFRA_BENCH_LOCK_DIR")
+    if configured is not None:
+        if not configured.strip():
+            return None
+        target = Path(configured)
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    roots = [lock_dir.resolve(), Path.cwd().resolve(), Path(__file__).resolve().parent]
+    visited: set[Path] = set()
+    for base in roots:
+        for cur in (base, *base.parents):
+            if cur in visited:
+                continue
+            visited.add(cur)
+            candidate = cur / ".work" / "locks"
+            if candidate.is_dir():
+                return candidate
+            dot_git = cur / ".git"
+            if dot_git.is_file():
+                try:
+                    raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                    if raw.startswith("gitdir:"):
+                        gitdir = (cur / raw.split(":", 1)[1].strip()).resolve()
+                        for gparent in gitdir.parents:
+                            wt_locks = gparent / ".work" / "locks"
+                            if wt_locks.is_dir():
+                                return wt_locks
+                except OSError:
+                    pass
+    return None
+
+
 @contextmanager
 def device_window(
     device: str,
     *,
     lock_dir: Path | str,
     busy_error: type[Exception] = DeviceBusyError,
+    acquire_shared_locks: bool = True,
 ):
     from .devices import find_device_adapter
 
@@ -116,16 +307,26 @@ def device_window(
     root.mkdir(parents=True, exist_ok=True)
     name = re.sub(r"[^a-zA-Z0-9_.-]", "_", device)
     adapter = find_device_adapter(device)
-    with (root / (name + ".lock")).open("a") as lock:
+    with ExitStack() as stack:
+        if acquire_shared_locks and adapter is not None:
+            shared_names = adapter.shared_lock_names(device)
+            shared_dir = _discover_shared_lock_dir(root) if shared_names else None
+            if shared_dir is not None:
+                for sname in shared_names:
+                    spath = shared_dir / sname
+                    spath.parent.mkdir(parents=True, exist_ok=True)
+                    spath.touch(exist_ok=True)
+                    if not _process_holds_flock(spath):
+                        sfile = stack.enter_context(spath.open("a"))
+                        fcntl.flock(sfile, fcntl.LOCK_EX)
+        lock = stack.enter_context((root / (name + ".lock")).open("a"))
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise busy_error(f"another Bench invocation owns device {device}") from None
         if adapter is not None:
-            with adapter.enter_window(device):
-                yield
-        else:
-            yield
+            stack.enter_context(adapter.enter_window(device))
+        yield
 
 
 def method_for(call: Any, settings: Any) -> str:
@@ -252,7 +453,12 @@ def execute_timed_stages(
     elif "native_compile_seconds" in call.metadata:
         stages_seconds["native_compile"] = call.metadata["native_compile_seconds"]
 
-    with device_window(call.device, lock_dir=lock_dir, busy_error=busy_error):
+    with device_window(
+        call.device,
+        lock_dir=lock_dir,
+        busy_error=busy_error,
+        acquire_shared_locks=bool(settings.enabled),
+    ):
         if on_stage:
             on_stage("first_call")
         reset_call(call)
@@ -264,11 +470,22 @@ def execute_timed_stages(
         samples_ms: list[float] = []
         method_name = ""
         if settings.enabled:
+            from .devices import find_device_adapter
+
             if on_stage:
                 on_stage("measurement")
+            adapter = find_device_adapter(call.device)
+            occ_snapshot = adapter.begin_occupancy_probe(call.device) if adapter is not None else None
             samples_ms, method_name = measure_call(call, settings)
+            occ_result = (
+                adapter.end_occupancy_probe(call.device, occ_snapshot)
+                if adapter is not None
+                else {"contended": False}
+            )
             if not samples_ms or any(not math.isfinite(x) or x <= 0 for x in samples_ms):
                 raise ValueError("timer must return nonempty finite positive samples in milliseconds")
+            report = evaluate_contention(samples_ms, occupancy=occ_result)
+            call.metadata["contention"] = report.to_dict()
         yield stages_seconds, samples_ms, method_name
 
 
