@@ -161,10 +161,11 @@ def compare_latency(
     *,
     margin: float = 0.05,
     resolution: float = 0.0,
-    short_limit: float = 0.0,
+    short_limit: float | None = None,
 ) -> LatencyComparison | None:
     """Envelope of within-round middle halves (Q1..Q3) in candidate/reference order."""
-    if not 0 <= margin < 1 or resolution < 0 or short_limit < 0:
+    if (not 0 <= margin < 1 or not math.isfinite(resolution) or resolution < 0
+            or (short_limit is not None and short_limit < 0)):
         raise ValueError("invalid comparison margins")
     bounds: list[tuple[float, float]] = []
     votes: list[str] = []
@@ -177,15 +178,11 @@ def compare_latency(
             for x in group
         ):
             raise ValueError("comparison requires finite positive latencies")
-        clo, _, chi = statistics.quantiles(candidate, n=4, method="inclusive")
-        rlo, _, rhi = statistics.quantiles(reference, n=4, method="inclusive")
+        clo, cmed, chi = statistics.quantiles(candidate, n=4, method="inclusive")
+        rlo, rmed, rhi = statistics.quantiles(reference, n=4, method="inclusive")
         lo, hi = clo / rhi, chi / rlo
         bounds.append((lo, hi))
-        floor = (
-            resolution
-            if min(statistics.median(candidate), statistics.median(reference)) < short_limit
-            else 0.0
-        )
+        floor = resolution if short_limit is None or min(cmed, rmed) < short_limit else 0.0
         if hi < 1 - margin and rlo - chi > floor:
             votes.append("faster")
         elif lo > 1 + margin and clo - rhi > floor:
@@ -421,6 +418,10 @@ def execute_timed_stages(
             )
             if not samples_ms or any(not math.isfinite(x) or x <= 0 for x in samples_ms):
                 raise ValueError("timer must return nonempty finite positive samples in milliseconds")
+            if adapter is not None:
+                floor = adapter.timer_floor_us(call.device, method_name)
+                if floor is not None:
+                    call.metadata["timer_floor_us"] = floor
             report = evaluate_contention(samples_ms, occupancy=occ_result)
             call.metadata["contention"] = report.to_dict()
         yield stages_seconds, samples_ms, method_name

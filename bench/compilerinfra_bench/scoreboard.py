@@ -19,6 +19,23 @@ class CandidateMeasurement:
     status: str = "passed"
     rounds_us: tuple[tuple[float, ...], ...] = ()
     error: str = ""
+    timer_floor_us: float = 0.0
+
+    @classmethod
+    def from_results(cls, rows, *, category="library"):
+        """Read repeated runs of one implementation from Bench results.json."""
+        rows = tuple(rows)
+        if not rows:
+            raise ValueError("a measurement needs at least one run")
+        impl = rows[0]["implementation"]
+        if any(row["implementation"] != impl for row in rows):
+            raise ValueError("rounds must belong to one implementation")
+        for row in rows:
+            if row["status"] != "passed":
+                return cls(impl, category, row["status"], error=row.get("error") or "")
+        rounds = tuple(tuple(ms * 1000 for ms in row["samples_ms"]) for row in rows)
+        floor = max(row["metadata"].get("timer_floor_us", 0.0) for row in rows)
+        return cls(impl, category, rounds_us=rounds, timer_floor_us=floor)
 
 
 @dataclass(frozen=True)
@@ -75,7 +92,7 @@ def select_strongest_reference(
     candidates: Sequence[CandidateMeasurement],
     *,
     margin: float = 0.05,
-    short_limit: float = 0.0,
+    short_limit: float | None = None,
     resolution: float = 0.0,
     check_round_dispersion: bool = True,
 ) -> StrongestReferenceSelection:
@@ -204,7 +221,7 @@ def select_strongest_reference(
         paired_rounds,
         margin=margin,
         short_limit=short_limit,
-        resolution=resolution,
+        resolution=max(resolution, winner.timer_floor_us),
     )
     if cmp is not None:
         cls_en = cmp.classification

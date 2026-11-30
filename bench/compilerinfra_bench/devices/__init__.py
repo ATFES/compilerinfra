@@ -14,6 +14,7 @@ from pathlib import Path
 import pkgutil
 import re
 import threading
+import time
 from typing import Any, Callable
 
 
@@ -162,6 +163,13 @@ class DeviceAdapter:
 
     def describe_device(self, device: str) -> dict[str, Any]:
         return {}
+
+    def timer_floor_us(self, device: str, method: str) -> float | None:
+        if method == "host":
+            return time.get_clock_info("perf_counter").resolution * 1e6
+        if method == "cpu_native_monotonic":
+            return time.clock_getres(time.CLOCK_MONOTONIC) * 1e6
+        return None
 
     def runtime_provenance(self, device: str) -> dict[str, dict[str, Any]]:
         return {}

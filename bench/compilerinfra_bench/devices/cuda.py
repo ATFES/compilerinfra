@@ -163,6 +163,13 @@ def _probe_cuda_peers(device: str) -> dict[str, Any] | None:
 
 
 class CudaDeviceAdapter(DeviceAdapter):
+    def timer_floor_us(self, device: str, method: str) -> float | None:
+        if method in ("cuda_event", "cuda_graph"):
+            # cudaEventElapsedTime measures the interval between the two
+            # events (including in-graph event nodes) to about 0.5 us.
+            return 0.5
+        return super().timer_floor_us(device, method)
+
     kind = "cuda"
     exclusive_methods = ("cuda_graph", "cuda_event")
     default_operator_method = "cuda_graph"

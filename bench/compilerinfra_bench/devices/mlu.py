@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import lru_cache
 import ctypes as C
 import os
 from pathlib import Path
@@ -117,6 +118,24 @@ def _probe_mlu_peers(device: str) -> dict[str, Any] | None:
 
 
 class MluDeviceAdapter(DeviceAdapter):
+    @lru_cache(maxsize=None)
+    def timer_floor_us(self, device: str, method: str) -> float | None:
+        if method != "cnrt_notifier":
+            return super().timer_floor_us(device, method)
+        # cnrtNotifierDuration counts kernel execution only: even a long
+        # host delay between empty notifiers reads zero. Sample distinct
+        # device durations to estimate the smallest observable timer step.
+        import torch
+        with torch.mlu.device(device):
+            buf = torch.empty(1 << 18, device=device, dtype=torch.float32)
+            stream = torch.mlu.current_stream(device)
+            samples = {0.0}
+            for size in (1, 1 << 13, 1 << 16, buf.numel()):
+                times = cnrt_timer(buf[:size].zero_, stream, SimpleNamespace(warmup=1, samples=5))
+                samples.update(ms * 1000 for ms in times)
+        ordered = sorted(samples)
+        return min((b - a for a, b in zip(ordered, ordered[1:])), default=None)
+
     kind = "mlu"
     exclusive_methods = ()
     default_operator_method = None
