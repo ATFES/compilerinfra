@@ -7,12 +7,12 @@ on:
         type: boolean
         default: false
       auth_method:
-        description: 'PyPI authentication method (oidc Trusted Publisher or PYPI_API_TOKEN secret)'
+        description: 'PyPI authentication method (PYPI_API_TOKEN secret by default, or oidc Trusted Publisher)'
         type: choice
         options:
-          - oidc
           - token
-        default: oidc
+          - oidc
+        default: token
   push:
     tags:
       - 'v*'
@@ -58,14 +58,14 @@ jobs:
         with:
           name: compilerinfra-dist
           path: dist
-      - name: Publish to PyPI via Trusted Publisher (OIDC)
-        if: ${{ (inputs.auth_method || 'oidc') == 'oidc' }}
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist/
-      - name: Publish to PyPI via API token fallback
-        if: ${{ inputs.auth_method == 'token' }}
+      - name: Publish to PyPI via API token
+        if: ${{ (inputs.auth_method || 'token') == 'token' }}
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
           password: ${{ secrets.PYPI_API_TOKEN }}
+      - name: Publish to PyPI via Trusted Publisher (OIDC)
+        if: ${{ inputs.auth_method == 'oidc' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
