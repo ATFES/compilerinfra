@@ -28,7 +28,7 @@ dtype 精度特性（含 FP32/FP16/BF16/FP64 及 E4M3FN/E5M2 等低精度浮点�
 
 1. **新增出口**：只在产品仓 `exits/<exit>/` 登记并声明 `device_kind`，在对应 `runtime/<exit>/binding/target.py` 的 `toolchain_provenance()` 声明其下游编译器版本读取；套件经产品公开接口动态枚举出口，不维护静态出口元组。
 2. **新增设备**：只在骨架 `compilerinfra/bench/compilerinfra_bench/devices/<kind>.py` 登记一处 `DeviceAdapter`（互斥锁键、缓存冲刷、流同步、硬件计时器、`runtime_provenance`），由包自动发现。
-3. **新增参照实现**：只在套件 `providers/<lib>.py` 登记一处 `ReferenceProvider`（自动发现）；匹配所用的 tag 对骨架保持为不透明字符串，词表归套件（可同时包含算子专属 tag 与通用能力 tag，如绑定纯 PyTorch `oracle` 的 `pytorch:oracle`、`inductor:oracle`）。
+3. **新增参照实现**：只在套件 `providers/<lib>.py` 登记一处 `ReferenceProvider`（自动发现，声明 `category` 为 `compiled`、`library` 或 `eager`）；匹配所用的 tag 对骨架保持为不透明字符串，词表归套件（可同时包含算子专属 tag 与通用能力 tag，如绑定纯 PyTorch `oracle` 的 `pytorch:oracle`、`inductor:oracle`）。计分板由骨架 `select_strongest_reference` 按同设备已声明且通过数值判据的候选自动选最快实现为主对照，`eager` 保留为辅助列，`compiled`（如 Inductor）编译或数值失败显式记录原因并回退次强参照。
 4. **新增 workload**：作者程序写在产品对应领域示例模块并由 `examples.py` 导出；Bench 侧只在套件对应领域模块 `workloads/<domain>.py` 登记一处规格（含输入、数学 oracle、参测能力 tag 与必要的带理由覆盖）。
 
 ## 4. 独立性与演进纪律

@@ -52,6 +52,7 @@ class ProviderClaim:
     prepare: Callable[[Any, Any, Any], Any]
     description: str = ""
     semantic_tiers: tuple[SemanticTier, ...] = ()
+    category: str | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class ReferenceProvider:
     description: str
     claims: tuple[ProviderClaim, ...]
     implementation_descriptions: Mapping[str, str] = field(default_factory=dict)
+    category: str = "library"
 
 
 class ProviderRegistry:
@@ -73,6 +75,7 @@ class ProviderRegistry:
         self._impl_device_kinds: dict[str, list[str]] = {}
         self._impl_descriptions: dict[str, str] = {}
         self._impl_providers: dict[str, str] = {}
+        self._impl_categories: dict[str, str] = {}
         for provider in providers:
             self.add(provider)
 
@@ -81,9 +84,12 @@ class ProviderRegistry:
         for impl_name, desc in provider.implementation_descriptions.items():
             self._impl_descriptions.setdefault(impl_name, desc)
             self._impl_providers.setdefault(impl_name, provider.name)
+            self._impl_categories.setdefault(impl_name, provider.category)
         for claim in provider.claims:
             self._claims_by_tag.setdefault(claim.tag, []).append((provider, claim))
             self._impl_providers.setdefault(claim.implementation, provider.name)
+            eff_cat = claim.category or provider.category
+            self._impl_categories[claim.implementation] = eff_cat
             if claim.description and claim.implementation not in self._impl_descriptions:
                 self._impl_descriptions[claim.implementation] = claim.description
             kinds = self._impl_device_kinds.setdefault(claim.implementation, [])
@@ -137,13 +143,60 @@ class ProviderRegistry:
             return None
         kinds = self.device_kinds_for_implementation(impl_name)
         desc = self._impl_descriptions.get(impl_name) or f"Reference implementation from {self._impl_providers[impl_name]}."
+        cat = self._impl_categories.get(impl_name, "library")
         return {
             "name": impl_name,
             "kind": "library",
+            "category": cat,
             "provider": self._impl_providers[impl_name],
             "device_kinds": list(kinds),
             "description": desc,
         }
+
+    def reference_candidates_for(
+        self,
+        tags: Sequence[str] | str,
+        *,
+        device_kind: str,
+        tier: str | None = None,
+        case_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Enumerate declared same-device mature references eligible for `(device_kind, tier, case_name)`."""
+        active_tier = tier or "default"
+        found: dict[str, dict[str, Any]] = {}
+        for provider, claim in self.claims_for(tags):
+            if device_kind not in claim.device_kinds:
+                continue
+            scoped_tiers = tuple(
+                st
+                for st in claim.semantic_tiers
+                if not st.device_kinds or device_kind in st.device_kinds
+            )
+            if scoped_tiers:
+                matched = [
+                    st
+                    for st in scoped_tiers
+                    if st.scoreboard_primary
+                    and (st.case is None or case_name is None or st.case == case_name)
+                    and st.tier == active_tier
+                ]
+                if not matched:
+                    continue
+            cat = claim.category or provider.category
+            desc = claim.description or provider.implementation_descriptions.get(
+                claim.implementation, provider.description
+            )
+            entry = found.get(claim.implementation)
+            if entry is None:
+                found[claim.implementation] = {
+                    "implementation": claim.implementation,
+                    "provider": provider.name,
+                    "category": cat,
+                    "description": desc,
+                }
+            elif entry["category"] == "eager" and cat != "eager":
+                entry["category"] = cat
+        return list(found.values())
 
     def semantic_tiers_for(self, tags: Sequence[str] | str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []

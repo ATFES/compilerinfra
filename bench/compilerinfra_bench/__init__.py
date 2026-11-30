@@ -46,6 +46,11 @@ from .providers import (
     discover_providers,
 )
 from .registry import SuiteRegistry, WorkloadDeclaration
+from .scoreboard import (
+    CandidateMeasurement,
+    StrongestReferenceSelection,
+    select_strongest_reference,
+)
 from .timing import (
     ContentionReport,
     DeviceBusyError,
@@ -73,6 +78,7 @@ except Exception:
     __version__ = "0.6.0"
 
 __all__ = [
+    "CandidateMeasurement",
     "ContentionReport",
     "DeviceAdapter",
     "DeviceBusyError",
@@ -91,6 +97,7 @@ __all__ = [
     "ReferenceProvider",
     "SemanticTier",
     "SentinelGuard",
+    "StrongestReferenceSelection",
     "SuiteRegistry",
     "ToleranceOverride",
     "WorkloadDeclaration",
@@ -128,6 +135,7 @@ __all__ = [
     "sample_native_call",
     "sample_timer",
     "seed_sentinel",
+    "select_strongest_reference",
     "summarize_size_scaling",
     "synchronize_call",
     "transfer_to_device",
