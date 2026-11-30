@@ -60,6 +60,7 @@ class Candidate:
     description: dict
     parent: str | None
     changes: list
+    before_revert: tuple | None = None
 
 
 class Scope:
@@ -71,11 +72,21 @@ class Scope:
             if library
             else _discover_installed_library(self.workspace)
         )
-        if (
-            resolved_library
-            and profile == "development"
-            and self.outputs.is_relative_to(self.workspace)
-        ):
+        self.private = None
+        self.profile = profile
+        self.library = resolved_library
+        self.observations = Observations()
+        self.values = {}
+        self.owned = {}
+        self.base_key = None
+        if self.library:
+            self.load_base()
+
+    @property
+    def root(self):
+        if self.private is not None:
+            return Path(self.private.name)
+        if self.profile == "development" and self.outputs.is_relative_to(self.workspace):
             rel = self.outputs.relative_to(self.workspace) / ".compiler-scope"
             if subprocess.run(
                 ["git", "-C", self.workspace, "check-ignore", "-q", str(rel)]
@@ -85,51 +96,68 @@ class Scope:
                 )
         self.outputs.mkdir(parents=True, exist_ok=True)
         self.private = TemporaryDirectory(dir=self.outputs, prefix=".compiler-")
-        self.root = Path(self.private.name)
-        self.profile = profile
-        self.library = resolved_library
-        self.observations = Observations()
-        self.values = {}
-        self.owned = {}
-        self.base_key = None
-        if self.library:
-            try:
-                self.load_base()
-            except BaseException:
-                self.close()
-                raise
+        return Path(self.private.name)
 
     def load_base(self):
         key = uuid4().hex
-        # Pin the library inode and its installed assets for the lifetime of
-        # this build. A later adoption can replace the public installation.
-        pinned = self.root / key / "baseline" / self.library.parent.name
-        pinned.mkdir(parents=True)
-        for file in self.library.parent.iterdir():
-            if file == self.library or file.name == self.library.name + ".python":
-                shutil.copy2(file, pinned / file.name)
-            elif (
-                file.name
-                == self.library.name.removeprefix("lib").split(".so")[0] + ".assets"
-            ):
-                shutil.copytree(file, pinned / file.name)
-            else:
-                (pinned / file.name).symlink_to(file)
-        worker = Worker(pinned / self.library.name, self.profile)
+        worker = Worker(self.library, self.profile)
         try:
             desc = worker.call("open", key, configuration={})
-            snap = None
             if self.profile == "development":
-                model = tree(self.workspace)
-                roots = {k: Path(p) for k, p in model["packages"].items()}
-                snap = Snapshot(self.root / key, roots)
                 worker.call("activate", key)
-            self.values[key] = Candidate(worker, snap, desc, None, [])
-            self.owned[worker] = self.root / key
-            self.base_key = key
         except BaseException:
             worker.close()
             raise
+        self.values[key] = Candidate(worker, None, desc, None, [])
+        self.owned[worker] = None
+        self.base_key = key
+
+    def _pin_install(self):
+        key = self.base_key
+        worker = self.values[key].worker
+        if self.owned[worker] is not None:
+            return
+        # Pin the library inode and its installed assets for the lifetime of
+        # this build. A later adoption can replace the public installation.
+        folder = self.root / key
+        pinned = folder / "baseline" / self.library.parent.name
+        pinned.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=pinned.parent) as stage:
+            dest = Path(stage) / pinned.name
+            dest.mkdir()
+            for file in self.library.parent.iterdir():
+                if file == self.library or file.name == self.library.name + ".python":
+                    shutil.copy2(file, dest / file.name)
+                elif file.name == self.library.name.removeprefix("lib").split(".so")[0] + ".assets":
+                    shutil.copytree(file, dest / file.name)
+                else:
+                    (dest / file.name).symlink_to(file)
+            dest.rename(pinned)
+        # The live handle retains its loaded modules and checkpoint history.
+        # External measurements now open the matching private installation.
+        private_library = pinned / self.library.name
+        try:
+            worker.call("pin", key, library=str(private_library))
+        except BaseException:
+            shutil.rmtree(pinned)
+            raise
+        worker.library = private_library
+        self.owned[worker] = folder
+
+    def _derivation_sources(self, key):
+        base = self.values[self.base_key]
+        if base.snapshot is None:
+            self._pin_install()
+            roots = {k: Path(p) for k, p in tree(self.workspace)["packages"].items()}
+            folder = self.root / self.base_key / uuid4().hex
+            base.snapshot = Snapshot(folder, roots)
+        c = self.values[key]
+        if c.before_revert is not None:
+            # A fresh scope can revert before its first derivation. Rebuild
+            # the previous source basis only if someone derives that handle.
+            restored, patches = c.before_revert
+            c.snapshot = restored.snapshot.derive(self.root / uuid4().hex, patches, reverse=True)
+            c.before_revert = None
 
     def key(self, id):
         k = self.base_key if id == "base" else id
@@ -171,6 +199,7 @@ class Scope:
 
     def derive(self, parent, configuration, patch, extensions):
         base_key = self.key(parent)
+        self._derivation_sources(base_key)
         base = self.values[base_key]
         key = uuid4().hex
         folder = self.root / key
@@ -216,7 +245,7 @@ class Scope:
         if not any(x.worker is c.worker for x in self.values.values()):
             c.worker.close()
             folder = self.owned.pop(c.worker)
-            if folder.exists():
+            if folder is not None and folder.exists():
                 shutil.rmtree(folder)
         return key
 
@@ -225,6 +254,7 @@ class Scope:
         c = self.values[key]
         folder = self.root / uuid4().hex
         with adoption_lock(self.workspace):
+            self._derivation_sources(key)
             model = tree(self.workspace)
             if c.snapshot.initial != self.values[self.base_key].snapshot.initial:
                 raise ValueError(
@@ -287,6 +317,7 @@ class Scope:
             record = json.loads((saved / "reverse.json").read_text())
             roots = {k:Path(v) for k,v in model["packages"].items()}
             patches = {k:v.encode() for k,v in record["patches"].items()}
+            self._pin_install()
             with TemporaryDirectory(dir=self.root,ignore_cleanup_errors=True) as tmp, applied(roots,patches):
                 stage = Path(tmp) / "stage"
                 shutil.copytree(saved / "install", stage)
@@ -302,8 +333,12 @@ class Scope:
                         candidate=self.values.pop(abandoned)
                         pinned=self.owned.pop(candidate.worker)
                         candidate.worker.close()
-                        shutil.rmtree(pinned,ignore_errors=True)
+                        if pinned is not None:
+                            shutil.rmtree(pinned,ignore_errors=True)
                     raise
+                retired = self.values[previous]
+                if retired.snapshot is None:
+                    retired.before_revert = (self.values[self.base_key], record["patches"])
             shutil.rmtree(saved,ignore_errors=True)
             return {"base":self.base_key,"previous":previous,"library":str(self.library)}
 
@@ -479,7 +514,7 @@ class Scope:
                 from compilerinfra.measured import package_emitted
                 artifact = package_emitted(report, artifact)
             from tempfile import NamedTemporaryFile
-            with NamedTemporaryFile(dir=self.private.name, suffix=".cimeas") as package:
+            with NamedTemporaryFile(dir=self.root, suffix=".cimeas") as package:
                 package.write(artifact)
                 package.flush()
                 request["artifact_file"] = package.name
@@ -493,4 +528,5 @@ class Scope:
             worker.close()
         self.values.clear()
         self.owned.clear()
-        self.private.cleanup()
+        if self.private is not None:
+            self.private.cleanup()

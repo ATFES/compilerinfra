@@ -32,6 +32,17 @@ def serve(pipe, path, profile):
                         handles[key] = current.derive(delta)
                         current.close()
                     result = handles[key].describe()
+                elif op == "pin":
+                    lib = handles[key].library
+                    dest = Path(args["library"])
+                    catalog = catalogs.get(key)
+                    if catalog is not None:
+                        for name, path in catalog.skills.items():
+                            catalog.skills[name] = dest.parent / path.relative_to(lib.path.parent)
+                        for name, path in catalog.owners.items():
+                            catalog.owners[name] = str(dest.parent / Path(path).relative_to(lib.path.parent))
+                    lib.path = dest
+                    result = None
                 elif op == "activate" and profile == "development":
                     catalogs[key] = installed(handles[key])
                     result = None

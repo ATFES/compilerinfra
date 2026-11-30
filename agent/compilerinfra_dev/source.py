@@ -57,7 +57,7 @@ class Snapshot:
         }
         self.initial = {k: snapshot(src, self.roots[k]) for k, src in roots.items()}
 
-    def derive(self, folder, patches):
+    def derive(self, folder, patches, *, reverse=False):
         child = object.__new__(Snapshot)
         child.initial = self.initial
         child.roots = {}
@@ -66,7 +66,14 @@ class Snapshot:
             shutil.copytree(src, dest, symlinks=True)
             child.roots[key] = dest
         for key, patch in patches.items():
-            git(child.roots[key], "apply", "--binary", "-", data=patch.encode())
+            if patch:
+                git(child.roots[key], "apply", *(["--reverse"] if reverse else []),
+                    "--binary", "-", data=patch.encode())
+        if reverse:
+            child.initial = {}
+            for key, root in child.roots.items():
+                git(root, "add", "-f", "-A")
+                child.initial[key] = git(root, "write-tree").decode().strip()
         return child
 
     def delta(self, configuration, *, reverse=False):
