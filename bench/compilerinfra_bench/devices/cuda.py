@@ -171,8 +171,8 @@ class CudaDeviceAdapter(DeviceAdapter):
 
     def end_occupancy_probe(self, device: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
         limitation = (
-            "GeForce drivers report '-' for per-process pmon SM%; CUDA contention combines "
-            "pure-compute ('C') peer PID activity and synchronized idle-stream GPU utilization."
+            "GeForce drivers report '-' for per-process pmon SM% and card utilization is a ~1s rolling average "
+            "including this process's own first_call/measurement; CUDA occupancy contention tracks pure-compute ('C') peer PID activity."
         )
         if not snapshot:
             return {"contended": False, "limitations": limitation}
@@ -197,15 +197,7 @@ class CudaDeviceAdapter(DeviceAdapter):
                 dt = max(0, t_after - t_before)
                 if dt >= 3 and (dt / wall_ticks) >= 0.10:
                     active_peers.append(f"pid={pid}({info['cmd']},cpu_ticks={dt})")
-        idle_busy = int(snapshot["gpu_util"]) >= 25 and int(after["gpu_util"]) >= 25 and bool(after_peers)
-        contended = bool(active_peers or idle_busy)
-        reasons = []
-        if active_peers:
-            reasons.append("active peer CUDA compute process: " + ", ".join(active_peers))
-        if idle_busy:
-            reasons.append(
-                f"GPU utilization remained high while stream synchronized ({snapshot['gpu_util']}% -> {after['gpu_util']}%)"
-            )
+        contended = bool(active_peers)
         return {
             "contended": contended,
             "gpu_util_before": snapshot["gpu_util"],
@@ -213,7 +205,7 @@ class CudaDeviceAdapter(DeviceAdapter):
             "peer_compute_pids": sorted(after_peers),
             "active_peers": active_peers,
             "limitations": limitation,
-            "reason": "; ".join(reasons),
+            "reason": ("active peer CUDA compute process: " + ", ".join(active_peers)) if active_peers else "",
         }
 
     @contextmanager

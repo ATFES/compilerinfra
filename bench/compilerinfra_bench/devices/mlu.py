@@ -124,8 +124,8 @@ class MluDeviceAdapter(DeviceAdapter):
 
     def end_occupancy_probe(self, device: str, snapshot: dict[str, Any] | None) -> dict[str, Any]:
         limitation = (
-            "cnmon reports card-level MLU utilization and context PIDs without per-process IPU%; "
-            "MLU contention combines peer PID CPU activity and synchronized idle-stream utilization."
+            "cnmon reports ~1s rolling card-level MLU utilization (including this process's own first_call/measurement) "
+            "without per-process IPU%; MLU occupancy contention tracks peer context PID activity."
         )
         if not snapshot:
             return {"contended": False, "limitations": limitation}
@@ -146,15 +146,7 @@ class MluDeviceAdapter(DeviceAdapter):
                 dt = max(0, t_after - t_before)
                 if dt >= 3 and (dt / wall_ticks) >= 0.10:
                     active_peers.append(f"pid={pid}(cpu_ticks={dt})")
-        idle_busy = int(snapshot["mlu_util"]) >= 25 and int(after["mlu_util"]) >= 25 and bool(after_peers)
-        contended = bool(active_peers or idle_busy)
-        reasons = []
-        if active_peers:
-            reasons.append("active peer MLU process: " + ", ".join(active_peers))
-        if idle_busy:
-            reasons.append(
-                f"MLU utilization remained high while stream synchronized ({snapshot['mlu_util']}% -> {after['mlu_util']}%)"
-            )
+        contended = bool(active_peers)
         return {
             "contended": contended,
             "card": after["card"],
@@ -163,7 +155,7 @@ class MluDeviceAdapter(DeviceAdapter):
             "peer_mlu_pids": sorted(after_peers),
             "active_peers": active_peers,
             "limitations": limitation,
-            "reason": "; ".join(reasons),
+            "reason": ("active peer MLU process: " + ", ".join(active_peers)) if active_peers else "",
         }
 
     def supports_prebound_dtype(self, dtype: str) -> bool:
