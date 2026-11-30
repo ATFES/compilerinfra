@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "compilerinfra-bench"
 dynamic = ["version"]
 description = "Domain-independent benchmark harness and numerical verdict primitives for CompilerInfra"
+readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
 dependencies = ["numpy>=1.24"]

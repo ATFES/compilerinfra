@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "compilerinfra-agent"
 dynamic = ["version"]
 description = "Scoped compiler development, source plugins, CLI and MCP for CompilerInfra products"
+readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
 dependencies = ["compilerinfra==0.6.0", "mcp>=1.12,<2", "pydantic>=2,<3"]
