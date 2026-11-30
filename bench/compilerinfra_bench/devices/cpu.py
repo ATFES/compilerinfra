@@ -5,7 +5,6 @@ from __future__ import annotations
 import ctypes as ct
 import os
 from pathlib import Path
-import platform
 import shlex
 import shutil
 import subprocess
@@ -333,13 +332,8 @@ class CpuDeviceAdapter(DeviceAdapter):
             if block_ms > 0:
                 time.sleep(min(block_ms, 500) / 1000.0 + 0.02)
 
-    def shared_lock_names(self, device: str) -> tuple[str, ...]:
-        arch = platform.machine()
-        if arch in ("x86_64", "AMD64"):
-            return ("x86.lock",)
-        if arch == "riscv64":
-            return ("rvv.lock",)
-        return (f"cpu-{arch}.lock",)
+    def lock_identity(self, device: str) -> str:
+        return "cpu"
 
     def begin_occupancy_probe(self, device: str) -> dict[str, Any] | None:
         if not hasattr(os, "sched_getaffinity"):

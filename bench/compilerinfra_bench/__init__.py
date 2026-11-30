@@ -2,8 +2,10 @@
 
 from .devices import (
     DeviceAdapter,
+    acquire_device_lock,
     attach_device_call,
     collect_device_provenance,
+    device_lock_path,
     find_device_adapter,
     get_device_adapter,
     map_leaves,
@@ -95,6 +97,7 @@ __all__ = [
     "SuiteRegistry",
     "ToleranceOverride",
     "WorkloadDeclaration",
+    "acquire_device_lock",
     "assert_verdict",
     "attach_device_call",
     "cnrt_timer",
@@ -103,6 +106,7 @@ __all__ = [
     "command_version",
     "compare_latency",
     "cuda_event_batch",
+    "device_lock_path",
     "device_window",
     "discover_product_exits",
     "discover_providers",

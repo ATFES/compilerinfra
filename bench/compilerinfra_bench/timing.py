@@ -234,98 +234,26 @@ def synchronize_call(call: Any) -> None:
         adapter.synchronize(call)
 
 
-def _process_holds_flock(path: Path) -> bool:
-    """Return True if an open file descriptor in this process already holds a flock on `path`."""
-    if not (os.path.isdir("/proc/self/fd") and os.path.isdir("/proc/self/fdinfo")):
-        return False
-    try:
-        target = path.stat()
-    except OSError:
-        return False
-    try:
-        for fd_name in os.listdir("/proc/self/fd"):
-            if not fd_name.isdigit():
-                continue
-            try:
-                st = os.stat(f"/proc/self/fd/{fd_name}")
-                if (st.st_dev, st.st_ino) != (target.st_dev, target.st_ino):
-                    continue
-                with open(f"/proc/self/fdinfo/{fd_name}", "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        if line.startswith("lock:") and "FLOCK" in line:
-                            return True
-            except OSError:
-                continue
-    except OSError:
-        return False
-    return False
-
-
-def _discover_shared_lock_dir(lock_dir: Path) -> Path | None:
-    """Locate workspace-wide `.work/locks` (respecting `COMPILERINFRA_BENCH_LOCK_DIR` and git worktrees)."""
-    configured = os.environ.get("COMPILERINFRA_BENCH_LOCK_DIR")
-    if configured is not None:
-        if not configured.strip():
-            return None
-        target = Path(configured)
-        target.mkdir(parents=True, exist_ok=True)
-        return target
-    roots = [lock_dir.resolve(), Path.cwd().resolve(), Path(__file__).resolve().parent]
-    visited: set[Path] = set()
-    for base in roots:
-        for cur in (base, *base.parents):
-            if cur in visited:
-                continue
-            visited.add(cur)
-            candidate = cur / ".work" / "locks"
-            if candidate.is_dir():
-                return candidate
-            dot_git = cur / ".git"
-            if dot_git.is_file():
-                try:
-                    raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-                    if raw.startswith("gitdir:"):
-                        gitdir = (cur / raw.split(":", 1)[1].strip()).resolve()
-                        for gparent in gitdir.parents:
-                            wt_locks = gparent / ".work" / "locks"
-                            if wt_locks.is_dir():
-                                return wt_locks
-                except OSError:
-                    pass
-    return None
-
-
 @contextmanager
 def device_window(
     device: str,
     *,
-    lock_dir: Path | str,
+    lock_dir: Path | str | None = None,
     busy_error: type[Exception] = DeviceBusyError,
-    acquire_shared_locks: bool = True,
+    wait: bool = True,
 ):
-    from .devices import find_device_adapter
+    from .devices import acquire_device_lock, find_device_adapter
 
-    root = Path(lock_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    name = re.sub(r"[^a-zA-Z0-9_.-]", "_", device)
     adapter = find_device_adapter(device)
     with ExitStack() as stack:
-        if acquire_shared_locks and adapter is not None:
-            shared_names = adapter.shared_lock_names(device)
-            shared_dir = _discover_shared_lock_dir(root) if shared_names else None
-            if shared_dir is not None:
-                for sname in shared_names:
-                    spath = shared_dir / sname
-                    spath.parent.mkdir(parents=True, exist_ok=True)
-                    spath.touch(exist_ok=True)
-                    if not _process_holds_flock(spath):
-                        sfile = stack.enter_context(spath.open("a"))
-                        fcntl.flock(sfile, fcntl.LOCK_EX)
-        lock = stack.enter_context((root / (name + ".lock")).open("a"))
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise busy_error(f"another Bench invocation owns device {device}") from None
+        stack.enter_context(
+            acquire_device_lock(
+                device,
+                lock_dir=lock_dir,
+                busy_error=busy_error,
+                wait=wait,
+            )
+        )
         if adapter is not None:
             stack.enter_context(adapter.enter_window(device))
         yield
@@ -440,8 +368,9 @@ def execute_timed_stages(
     call: Any,
     settings: Any,
     *,
-    lock_dir: Path | str,
+    lock_dir: Path | str | None = None,
     busy_error: type[Exception] = DeviceBusyError,
+    wait: bool = True,
     on_stage: Callable[[str], None] | None = None,
 ):
     """Separate native_compile, cold first_call, and steady-state measurement inside the device window."""
@@ -459,7 +388,7 @@ def execute_timed_stages(
         call.device,
         lock_dir=lock_dir,
         busy_error=busy_error,
-        acquire_shared_locks=bool(settings.enabled),
+        wait=wait,
     ):
         if settings.enabled:
             from .devices import find_device_adapter
