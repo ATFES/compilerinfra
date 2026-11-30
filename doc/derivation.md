@@ -10,7 +10,7 @@ compile 返回 compilation_id。explain(compilation_id) 返回该次编译的候
 
 ## 产物包头与生效数值许可 ABI
 
-`ci_compile_measured` 发射自描述包 `CIMEAS1\n<header_bytes>\n<header_json><artifact>`，独立评测端无需导入产品即可通过 `compilerinfra.measured.unpack(raw)` 或 `compilerinfra.measured.numerical_permissions(raw)` 读取；`ci_compile_runtime` 的运行回执与 `ci_compile_trace` 的观察报告携带同名字段 `numerical_permissions`，与 `inspect` / `inspect-readiness` 显示偏离使用同一 C++ 解析源（从编译会话各已校验边界的 IR 读取 `ci.semantics`、操作级 `fastmath` 与作用域 `denormal-fp-math`）：
+`ci_compile_measured` 发射自描述包 `CIMEAS1\n<header_bytes>\n<header_json><artifact>`，独立评测端无需导入产品即可通过 `compilerinfra.measured.unpack(raw)` 或 `compilerinfra.measured.numerical_permissions(raw)` 读取；`ci_compile_runtime` 的运行回执与 `ci_compile_trace` 的观察报告携带同名字段 `numerical_permissions`，与 `inspect` 显示偏离使用同一 C++ 解析源（从编译会话各已校验边界的 IR 读取 `ci.semantics`、操作级 `fastmath` 与作用域 `denormal-fp-math`）：
 
 - `exit`：出口名称；`fastmath`：目标默认 `FastMathFlags`；`denormal_mode`：函数或目标生效的 `DenormalMode`（`output,input`）。
 - `bindings`：已解析 IR 中实际绑定的 `ci.semantics` 列表，每项含 `id`、`attribute`、`boundary`、`operations`、`scope`、`concept`、`reference_default`、`effective`、`deviation`（`bool`）、`source`、`downstream_option`、`reason`、`citation`。

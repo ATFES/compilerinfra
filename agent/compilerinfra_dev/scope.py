@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 from compilerinfra.tree import relative, tree
@@ -15,6 +16,41 @@ from .source import Snapshot, adoption_lock, applied, build
 from compilerinfra.installation import publish
 from .worker import Worker
 from compilerinfra.observations import Observations
+
+
+def _discover_installed_library(workspace: Path) -> Path | None:
+    """Locate an installed `lib<product>.so` for `workspace/product.json` when `--library` is omitted."""
+    product_json = workspace / "product.json"
+    if not product_json.is_file():
+        return None
+    try:
+        prod_name = json.loads(product_json.read_text(encoding="utf-8")).get("name", "").strip()
+    except Exception:
+        return None
+    if not prod_name:
+        return None
+    so_name = f"lib{prod_name}.so"
+    candidates: list[Path] = []
+    for env_key in ("COMPILERINFRA_LIBRARY", f"{prod_name.upper()}_LIBRARY"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            candidates.append(Path(raw).expanduser())
+    try:
+        mod = import_module(prod_name)
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file:
+            pkg_dir = Path(mod_file).resolve().parent
+            candidates.append(pkg_dir / "_bundled" / "lib" / so_name)
+            if len(pkg_dir.parents) >= 3:
+                candidates.append(pkg_dir.parents[2] / so_name)
+    except Exception:
+        pass
+    candidates.append(Path(sys.prefix) / "lib" / so_name)
+    for cand in candidates:
+        if cand.is_file():
+            # Preserve the public `lib<product>.so` filename so `load_base` locates `<product>.assets`.
+            return cand.parent.resolve() / cand.name
+    return None
 
 
 @dataclass
@@ -30,8 +66,13 @@ class Scope:
     def __init__(self, workspace, output_dir, library, profile):
         self.workspace = Path(workspace).resolve()
         self.outputs = Path(output_dir).resolve()
+        resolved_library = (
+            Path(library).parent.resolve() / Path(library).name
+            if library
+            else _discover_installed_library(self.workspace)
+        )
         if (
-            library
+            resolved_library
             and profile == "development"
             and self.outputs.is_relative_to(self.workspace)
         ):
@@ -46,9 +87,7 @@ class Scope:
         self.private = TemporaryDirectory(dir=self.outputs, prefix=".compiler-")
         self.root = Path(self.private.name)
         self.profile = profile
-        self.library = (
-            Path(library).parent.resolve() / Path(library).name if library else None
-        )
+        self.library = resolved_library
         self.observations = Observations()
         self.values = {}
         self.owned = {}

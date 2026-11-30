@@ -35,3 +35,10 @@
 ## 数值正确
 
 正确指结果落在作者合同允许的范围内，不要求和某个参照逐位相同。浮点输出以同输入的 FP64 结果为准计误差：先按 dtype 默认容差比较；不通过时，编译结果的误差不超过参照实现自身误差的 k 倍也算正确（PyTorch Dynamo `same()`）。整数、索引、布尔和特殊值核对精确值。只有严格档下正确舍入的单步运算、作者声明的求值顺序和检测禁用变换的语义探针才逐位核对。NaN 或 Inf 位置不同、写了不该写的元素，即使误差在容差内也是错误。判据和用法见 Bench 的数值文档。要求更严或更松，同样要给出处或在此判据下失败的用例。
+
+## 架构约定
+
+- 四仓（`compilerinfra`、`Intent`、`Intent-Bench`、`triton-weft`）以公开 `main` 为主线。
+- DSL 算子归 `Intent/examples/<领域>/`；在目标机就地安装、编译、执行和测量；PyTorch 集成沿用产物生态。
+- 判断标准：“成熟编译器里有没有这个东西？没有就回到根因去修。”
+- 入口：`compilerinfra-dev --workspace <产品仓>` 调 `layout → components → doctor → bench-describe`，再就地跑 `intent-bench run`。见 [organization](doc/organization.md)、[bench](doc/bench.md)、[workspace](doc/workspace.md)。
