@@ -73,8 +73,17 @@ def fingerprint(root):
         return {"revision": "unknown"}
 
 
-def package_version(base_version: str, root: Path) -> str:
-    """Return a PEP 440 version (`<base>+<count>.g<sha8>` in git checkouts, `<base>` otherwise)."""
+def _is_release_build(*extra_env_vars: str) -> bool:
+    for key in ("CI_RELEASE_BUILD", "RELEASE_BUILD", "COMPILERINFRA_RELEASE_BUILD", *extra_env_vars):
+        if os.environ.get(key, "").strip() in ("1", "true", "TRUE", "yes", "ON"):
+            return True
+    return False
+
+
+def package_version(base_version: str, root: Path, *, release_env: str = "CI_RELEASE_BUILD") -> str:
+    """Return `<base>` for release/sdist builds or `<base>+git<sha8>` in git checkouts."""
+    if _is_release_build(release_env):
+        return base_version
     root = Path(root).resolve()
     pkg_info = root / "PKG-INFO"
     if not (root / ".git").exists() and pkg_info.is_file():
@@ -86,29 +95,22 @@ def package_version(base_version: str, root: Path) -> str:
             return m.group(1)
         return base_version
     try:
-        top = Path(
-            os.fsdecode(
-                subprocess.check_output(
-                    ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
-                    stderr=subprocess.DEVNULL,
-                ).strip()
-            )
-        ).resolve()
-        if top == root:
-            count_proc = subprocess.run(
-                ["git", "-C", str(root), "rev-list", "--count", "HEAD"],
-                capture_output=True,
-                text=True,
-            )
-            count = count_proc.stdout.strip() if count_proc.returncode == 0 else ""
-            sha_proc = subprocess.run(
-                ["git", "-C", str(root), "rev-parse", "--short=8", "HEAD"],
-                capture_output=True,
-                text=True,
-            )
-            sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else ""
-            if count.isdigit() and sha:
-                return f"{base_version}+{count}.g{sha}"
+        branch_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
+        if branch.startswith("release"):
+            return base_version
+        sha_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--short=8", "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else ""
+        if sha:
+            return f"{base_version}+git{sha}"
     except Exception:
         pass
     return base_version
@@ -416,7 +418,7 @@ def sdk_provenance(sdk_root=None):
         dist = distribution("compilerinfra")
         ver = dist.version or SDK_VERSION
         out = {"version": ver, "sdk_version": SDK_VERSION, "path": str(here.parent)}
-        m_rev = re.search(r"\+\d+\.g([0-9a-f]{7,40})(?:\.|$)", ver)
+        m_rev = re.search(r"(?:\+git|\+\d+\.g)([0-9a-f]{7,40})(?:\.|$)", ver)
         if m_rev and ".d" not in ver.partition("+")[2]:
             out["revision"] = m_rev.group(1)
         direct = dist.read_text("direct_url.json")
