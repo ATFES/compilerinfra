@@ -240,8 +240,53 @@ extern "C" double measure(Call* calls, size_t count, Fill* fills, int32_t* statu
         shutil.rmtree(self.directory, ignore_errors=True)
 
 
+def _descendant_pids(root_pid: int) -> set[int]:
+    """Return live descendant PIDs of `root_pid` via `/proc/<pid>/task/<tid>/children`."""
+    found: set[int] = set()
+    queue = [root_pid]
+    while queue:
+        cur = queue.pop()
+        task_dir = f"/proc/{cur}/task"
+        try:
+            tids = os.listdir(task_dir)
+        except OSError:
+            continue
+        for tid in tids:
+            try:
+                with open(f"{task_dir}/{tid}/children", "rb") as f:
+                    tokens = f.read().split()
+                for tok in tokens:
+                    cpid = int(tok)
+                    if cpid != root_pid and cpid not in found:
+                        found.add(cpid)
+                        queue.append(cpid)
+            except (OSError, ValueError):
+                continue
+    return found
+
+
+def _pid_tree_ticks(root_pid: int) -> int | None:
+    total = 0
+    pids = {root_pid, *_descendant_pids(root_pid)}
+    read_any = False
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                raw = f.read()
+            rparen = raw.rfind(b")")
+            if rparen < 0:
+                continue
+            fields = raw[rparen + 2 :].split()
+            # utime(14) + stime(15) + cutime(16) + cstime(17) -> 0-based after state(3): indices 11..14
+            total += int(fields[11]) + int(fields[12]) + int(fields[13]) + int(fields[14])
+            read_any = True
+        except (OSError, ValueError, IndexError):
+            continue
+    return total if read_any else None
+
+
 def _read_linux_cpu_ticks(cpus: set[int]) -> tuple[int, int, int] | None:
-    """Return `(busy_ticks_on_cpus, idle_ticks_on_cpus, self_process_ticks)` from `/proc`."""
+    """Return `(busy_ticks_on_cpus, idle_ticks_on_cpus, self_tree_ticks)` from `/proc`."""
     if not (os.path.isfile("/proc/stat") and os.path.isfile("/proc/self/stat")):
         return None
     try:
@@ -256,14 +301,9 @@ def _read_linux_cpu_ticks(cpus: set[int]) -> tuple[int, int, int] | None:
                     vals = [int(x) for x in parts[1:]]
                     idle += vals[3] + (vals[4] if len(vals) > 4 else 0)
                     busy += vals[0] + vals[1] + vals[2] + sum(vals[5:8])
-        with open("/proc/self/stat", "rb") as f:
-            raw = f.read()
-        rparen = raw.rfind(b")")
-        if rparen < 0:
+        self_ticks = _pid_tree_ticks(os.getpid())
+        if self_ticks is None:
             return None
-        fields = raw[rparen + 2 :].split()
-        # utime(14) + stime(15) + cutime(16) + cstime(17) -> 0-based after state(3): indices 11..14
-        self_ticks = int(fields[11]) + int(fields[12]) + int(fields[13]) + int(fields[14])
         return busy, idle, self_ticks
     except Exception:
         return None
