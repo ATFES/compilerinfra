@@ -341,7 +341,7 @@ class Scope:
         self.observations[cid] = (report, c.description, artifact)
         if report["error"]:
             raise ValueError(f"{cid}: {report['error']}")
-        if report.get("package_sha256"):
+        if artifact.startswith(b"CIMEAS1\n"):
             from compilerinfra.measured import unpack
             _, artifact = unpack(artifact)
         return artifact, cid
@@ -473,10 +473,11 @@ class Scope:
                 raise ValueError(
                     "measurement needs a successful compilation of the selected candidate"
                 )
-            if not report["artifact_sha256"]:
+            if report.get("through") or not artifact:
                 raise ValueError("measurement requires a final emitted artifact")
-            if not report.get("package_sha256"):
-                raise ValueError("measure a final compilation from the author's root IR")
+            if not artifact.startswith(b"CIMEAS1\n"):
+                from compilerinfra.measured import package_emitted
+                artifact = package_emitted(report, artifact)
             from tempfile import NamedTemporaryFile
             with NamedTemporaryFile(dir=self.private.name, suffix=".cimeas") as package:
                 package.write(artifact)

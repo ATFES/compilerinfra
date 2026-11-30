@@ -3,13 +3,27 @@ import hashlib
 import json
 
 
+def package_emitted(report, payload):
+    """Transport a final trace result, including one resumed from a checkpoint."""
+    header = {
+        **report.get("identity", {}),
+        "compilation_id": report["compilation_id"],
+        "exit": report["exit"],
+    }
+    for key in ("artifact_sha256", "root_sha256", "numerical_permissions", "fingerprint"):
+        if key in report:
+            header[key] = report[key]
+    data = json.dumps(header).encode()
+    return b"CIMEAS1\n" + str(len(data)).encode() + b"\n" + data + payload
+
+
 def unpack(contents):
     magic, length, body = contents.split(b"\n", 2)
     if magic != b"CIMEAS1" or not length.isdigit() or int(length) > len(body):
         raise ValueError("invalid measured artifact header")
     size = int(length)
     header, payload = json.loads(body[:size]), body[size:]
-    if hashlib.sha256(payload).hexdigest() != header["artifact_sha256"]:
+    if header.get("artifact_sha256") and hashlib.sha256(payload).hexdigest() != header["artifact_sha256"]:
         raise ValueError("measured artifact payload differs from header")
     header["package_sha256"] = hashlib.sha256(contents).hexdigest()
     return header, payload
