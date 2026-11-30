@@ -59,15 +59,25 @@ endif()
 option(COMPILERINFRA_BUILD_TESTS "Build CompilerInfra SDK unit tests" OFF)
 if(standalone AND COMPILERINFRA_BUILD_TESTS)
   enable_testing()
-  add_executable(ci-v05-tests test/V05Tests.cpp)
-  if(COMPILERINFRA_LINK_MLIR_DYLIB)
-    target_link_libraries(ci-v05-tests PRIVATE CompilerInfraCore MLIR LLVM)
-  else()
-    target_link_libraries(ci-v05-tests PRIVATE CompilerInfraCore
-      MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect MLIRTensorDialect
-      MLIRVectorDialect)
-  endif()
-  add_test(NAME ci-v05-tests COMMAND ci-v05-tests)
+  foreach(_ci_test
+      terminal:test/TerminalTests.cpp
+      contract:test/ContractTests.cpp
+      address-proof:test/AddressProofTests.cpp
+      replay-proof:test/ReplayProofTests.cpp
+      tail-proof:test/TailProofTests.cpp)
+    string(REPLACE ":" ";" _ci_test_parts "${_ci_test}")
+    list(GET _ci_test_parts 0 _ci_test_name)
+    list(GET _ci_test_parts 1 _ci_test_src)
+    add_executable(ci-${_ci_test_name}-tests "${_ci_test_src}")
+    if(COMPILERINFRA_LINK_MLIR_DYLIB)
+      target_link_libraries(ci-${_ci_test_name}-tests PRIVATE CompilerInfraCore MLIR LLVM)
+    else()
+      target_link_libraries(ci-${_ci_test_name}-tests PRIVATE CompilerInfraCore
+        MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect MLIRTensorDialect
+        MLIRVectorDialect)
+    endif()
+    add_test(NAME ci-${_ci_test_name}-tests COMMAND ci-${_ci_test_name}-tests)
+  endforeach()
 endif()
 
 add_library(CompilerInfraRuntime INTERFACE)
