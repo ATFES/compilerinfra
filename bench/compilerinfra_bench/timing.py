@@ -82,7 +82,7 @@ def budget_counts(settings: Any, estimate_ms: float) -> tuple[int, int]:
     samples = (
         settings.samples
         if settings.samples is not None
-        else min(10000, max(1, math.ceil(settings.rep_ms / estimate_ms)))
+        else min(10000, max(3, math.ceil(settings.rep_ms / estimate_ms)))
     )
     return warmup, samples
 
