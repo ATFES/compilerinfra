@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes as C
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 from typing import Any, Callable
+import warnings
 
 import numpy as np
 
@@ -118,6 +120,21 @@ class MluDeviceAdapter(DeviceAdapter):
     kind = "mlu"
     exclusive_methods = ()
     default_operator_method = None
+
+    @contextmanager
+    def enter_window(self, device: str):
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error",
+                message=r".*not currently supported on the MLU backend and will fall back to run on the CPU.*",
+                category=UserWarning,
+            )
+            warnings.filterwarnings(
+                "error",
+                message=r".*does not support bfloat16 compilation natively, skipping.*",
+                category=UserWarning,
+            )
+            yield
 
     def begin_occupancy_probe(self, device: str) -> dict[str, Any] | None:
         return _probe_mlu_peers(device)
