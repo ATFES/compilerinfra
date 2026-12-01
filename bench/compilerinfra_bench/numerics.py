@@ -1438,6 +1438,13 @@ def fp64_execution():
         no_upcast_ops.add(torch.Tensor.unflatten)
     sdpa_fn = getattr(torch.nn.functional, "scaled_dot_product_attention", None)
 
+    def _as_fp64(t: Any) -> Any:
+        unwrapped = _tensor_fp64_unwrapped(t)
+        src = unwrapped if unwrapped is not None else t
+        if src.dtype == torch.float64 and src.device == t.device:
+            return src
+        return src.to(device=t.device, dtype=torch.float64)
+
     class _Fp64Mode(TorchFunctionMode):
         def __torch_function__(self, func, types, args=(), kwargs=None):
             kwargs = {} if kwargs is None else dict(kwargs)
@@ -1455,7 +1462,7 @@ def fp64_execution():
 
             if func is torch.Tensor.float or func is torch.Tensor.double:
                 self_t = args[0]
-                return self_t.to(torch.float64)
+                return _as_fp64(self_t)
 
             if func in (torch.frombuffer, torch.from_numpy):
                 res = func(*args, **kwargs)
@@ -1465,10 +1472,9 @@ def fp64_execution():
 
             if func in (torch.Tensor.half, torch.Tensor.bfloat16):
                 self_t = args[0]
-                target = torch.float16 if func is torch.Tensor.half else torch.bfloat16
                 res = func(*args, **kwargs)
-                if self_t.dtype == torch.float64:
-                    res._fp64_pre_cast = self_t
+                if self_t.dtype == torch.float64 or _tensor_fp64_unwrapped(self_t) is not None:
+                    res._fp64_pre_cast = _as_fp64(self_t).to(device=res.device)
                 return res
 
             if func is torch.Tensor.to:
@@ -1478,21 +1484,31 @@ def fp64_execution():
                 if target_dtype is None and rest:
                     if isinstance(rest[0], torch.dtype):
                         target_dtype = rest[0]
+                    elif len(rest) >= 2 and isinstance(rest[1], torch.dtype):
+                        target_dtype = rest[1]
                     elif isinstance(rest[0], torch.Tensor):
                         target_dtype = rest[0].dtype
-                if target_dtype is torch.float32:
+                if target_dtype in (torch.float32, torch.float64):
+                    base64 = _as_fp64(self_t)
                     if kwargs.get("dtype") is torch.float32:
                         kwargs["dtype"] = torch.float64
-                    elif rest and isinstance(rest[0], torch.dtype):
-                        args = (self_t, torch.float64, *rest[1:])
-                    return func(*args, **kwargs)
+                    elif rest:
+                        if isinstance(rest[0], torch.dtype):
+                            rest = (torch.float64, *rest[1:])
+                        elif len(rest) >= 2 and isinstance(rest[1], torch.dtype):
+                            rest = (rest[0], torch.float64, *rest[2:])
+                        elif isinstance(rest[0], torch.Tensor) and rest[0].dtype != torch.float64:
+                            rest = (rest[0].to(dtype=torch.float64), *rest[1:])
+                    return func(base64, *rest, **kwargs)
                 res = func(*args, **kwargs)
-                if target_dtype in narrow_dtypes and self_t.dtype == torch.float64:
-                    res._fp64_pre_cast = self_t
+                if target_dtype in narrow_dtypes and (
+                    self_t.dtype == torch.float64 or _tensor_fp64_unwrapped(self_t) is not None
+                ):
+                    res._fp64_pre_cast = _as_fp64(self_t).to(device=res.device)
                 elif target_dtype is None or target_dtype == self_t.dtype:
-                    pre = getattr(self_t, "_fp64_pre_cast", None)
+                    pre = _tensor_fp64_unwrapped(self_t)
                     if pre is not None:
-                        res._fp64_pre_cast = pre.to(res.device)
+                        res._fp64_pre_cast = pre.to(device=res.device, dtype=torch.float64)
                 return res
 
             if func is torch.Tensor.view:
@@ -1500,7 +1516,7 @@ def fp64_execution():
                 if len(args) == 2 and isinstance(args[1], torch.dtype):
                     return func(*args, **kwargs)
                 res = func(*args, **kwargs)
-                pre = getattr(self_t, "_fp64_pre_cast", None)
+                pre = _tensor_fp64_unwrapped(self_t)
                 if pre is not None and pre.shape != res.shape and pre.numel() == res.numel():
                     res._fp64_pre_cast = pre.reshape(res.shape)
                 return res
@@ -1508,7 +1524,7 @@ def fp64_execution():
             if func is torch.Tensor.reshape_as:
                 self_t, other = args[0], args[1]
                 res = func(self_t, other)
-                pre = getattr(self_t, "_fp64_pre_cast", None)
+                pre = _tensor_fp64_unwrapped(self_t)
                 if pre is not None:
                     res._fp64_pre_cast = pre.reshape(other.shape)
                 return res
@@ -1590,11 +1606,11 @@ def fp64_execution():
 
             if sdpa_fn is not None and func is sdpa_fn:
                 up_args = tuple(
-                    a.to(torch.float64) if isinstance(a, torch.Tensor) and a.is_floating_point() else a
+                    _as_fp64(a) if isinstance(a, torch.Tensor) and a.is_floating_point() else a
                     for a in args
                 )
                 up_kwargs = {
-                    k: (v.to(torch.float64) if isinstance(v, torch.Tensor) and v.is_floating_point() else v)
+                    k: (_as_fp64(v) if isinstance(v, torch.Tensor) and v.is_floating_point() else v)
                     for k, v in kwargs.items()
                 }
                 q_t = up_args[0]
@@ -1633,14 +1649,31 @@ def fp64_execution():
             if func in no_upcast_ops:
                 return func(*args, **kwargs)
 
-            # Do not upcast in-place mutations on narrow tensors (e.g., output.add_(partial_f16)).
+            # Do not upcast in-place mutations on narrow tensors (e.g., output.add_(partial_f16)),
+            # while maintaining the un-truncated FP64 shadow buffer for narrow accumulations.
             func_name = getattr(func, "__name__", "")
             if func_name.endswith("_") and args and isinstance(args[0], torch.Tensor) and args[0].dtype in narrow_dtypes:
+                if (
+                    func is torch.Tensor.add_
+                    and len(args) >= 2
+                    and isinstance(args[1], torch.Tensor)
+                    and (args[1].dtype == torch.float64 or _tensor_fp64_unwrapped(args[1]) is not None)
+                ):
+                    dst = args[0]
+                    val64 = _as_fp64(args[1])
+                    owner = dst._base if dst._base is not None else dst
+                    shadow = getattr(owner, "_fp64_shadow", None)
+                    if shadow is None:
+                        shadow = owner.detach().to(torch.float64)
+                        owner._fp64_shadow = shadow
+                    shadow_view = shadow.as_strided(dst.shape, dst.stride(), dst.storage_offset())
+                    shadow_view.add_(val64, *args[2:], **kwargs)
+                    return func(dst, args[1].to(dst.dtype), *args[2:], **kwargs)
                 return func(*args, **kwargs)
 
             def _up(x: Any) -> Any:
-                if isinstance(x, torch.Tensor) and x.is_floating_point() and x.dtype != torch.float64:
-                    return x.to(torch.float64)
+                if isinstance(x, torch.Tensor) and x.is_floating_point():
+                    return _as_fp64(x)
                 if isinstance(x, tuple):
                     return tuple(_up(i) for i in x)
                 if isinstance(x, list):

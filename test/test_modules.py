@@ -354,3 +354,35 @@ def test_product_modules_ancestor_runtime_isolation(tmp_path: Path):
             loader.runtime("tile", "nonexistent")
     finally:
         loader.close()
+
+
+def test_fp64_mode_preserves_untruncated_intermediate_across_narrow_roundtrips():
+    torch = pytest.importorskip("torch")
+    from compilerinfra_bench.numerics import evaluate_outputs, run_dual_oracle
+
+    def clone_tree(tree):
+        return tuple(x.clone() for x in tree)
+
+    g = torch.Generator().manual_seed(7)
+    a = torch.randn(16, 64, generator=g, dtype=torch.bfloat16)
+    b = torch.randn(16, 64, generator=g, dtype=torch.float32)
+    c = torch.randn(64, 32, generator=g, dtype=torch.bfloat16)
+
+    def narrow_intermediate_oracle(inputs):
+        x, scale, w = inputs
+        # Intermediate BF16/FP16 round-trips must not corrupt fp64_expected.
+        scaled = (x.float() * scale).to(x.dtype).float()
+        mixed = scaled.half().to(torch.float32)
+        return mixed @ w.float()
+
+    expected, fp64_expected = run_dual_oracle(narrow_intermediate_oracle, (a, b, c), clone_fn=clone_tree)
+    exact_fp64 = (a.to(torch.float64) * b.to(torch.float64)) @ c.to(torch.float64)
+    assert fp64_expected.dtype == torch.float64
+    assert torch.allclose(fp64_expected, exact_fp64, rtol=1e-12, atol=1e-12)
+    assert not torch.allclose(expected.to(torch.float64), exact_fp64, rtol=1e-4, atol=1e-4)
+
+    # Full-FP32 fused execution (like TorchInductor) is closer to exact_fp64 than the BF16/FP16 reference and passes.
+    fused_fp32 = (a.float() * b) @ c.float()
+    verdict = evaluate_outputs(fused_fp32, expected, fp64_expected)
+    assert verdict.passed, verdict.summary
+
