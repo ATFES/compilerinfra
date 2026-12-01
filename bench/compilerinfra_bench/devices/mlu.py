@@ -1,4 +1,4 @@
-"""Cambricon MLU device timing adapter: CNRT notifier intervals, stream sync, and tensor transfer."""
+"""Cambricon MLU device timing adapter: CNRT notifier intervals, L2 cache flush, stream sync, and tensor transfer."""
 
 from __future__ import annotations
 
@@ -20,6 +20,50 @@ import numpy as np
 from . import DeviceAdapter, _UNSET, map_leaves
 
 
+_MLU_FLUSH_BUFFERS: dict[Any, Any] = {}
+
+
+def _mlu_l2_flush_buffer(torch_mod: Any, device: Any) -> tuple[Any, int]:
+    dev = torch_mod.device(device)
+    if getattr(dev, "index", None) is None and hasattr(torch_mod.mlu, "current_device"):
+        dev = torch_mod.device("mlu", torch_mod.mlu.current_device())
+    l2_bytes = 0
+    try:
+        props = torch_mod.mlu.get_device_properties(dev)
+        l2_bytes = int(
+            getattr(props, "L2_cache_size", 0)
+            or getattr(props, "l2_cache_size", 0)
+            or 0
+        )
+    except Exception:
+        l2_bytes = 0
+    size = max(256 * 1024 * 1024, 2 * l2_bytes)
+    words = (size + 3) // 4
+    cache = _MLU_FLUSH_BUFFERS.get(dev)
+    if cache is None or cache.numel() < words:
+        cache = torch_mod.empty(words, dtype=torch_mod.int32, device=dev)
+        _MLU_FLUSH_BUFFERS[dev] = cache
+    return cache, l2_bytes
+
+
+def _mlu_flush(torch_mod: Any, call: Any, stream: Any, settings: Any) -> Callable[[], Any] | None:
+    if getattr(settings, "cache", "flush") == "warm":
+        call.metadata["cache_policy"] = "warm"
+        return None
+    cache, l2_bytes = _mlu_l2_flush_buffer(torch_mod, call.device)
+    call.metadata.update(
+        cache_policy="flush_l2",
+        cache_bytes=cache.numel() * 4,
+        l2_cache_bytes=l2_bytes,
+    )
+
+    def _clear() -> None:
+        with torch_mod.mlu.stream(stream):
+            cache.zero_()
+
+    return _clear
+
+
 def _load_cnrt() -> C.CDLL:
     neuware = os.environ.get("NEUWARE_HOME")
     if neuware:
@@ -34,6 +78,7 @@ def cnrt_timer(
     stream: Any,
     settings: Any,
     reset: Callable[[], None] | None = None,
+    flush: Callable[[], Any] | None = None,
 ) -> list[float]:
     lib = _load_cnrt()
     raw_handle = getattr(stream, "mlu_stream", getattr(stream, "handle", stream))
@@ -54,10 +99,13 @@ def cnrt_timer(
             if reset is not None:
                 reset()
             launch()
+        stream.synchronize()
         samples = []
         for _ in range(settings.samples):
             if reset is not None:
                 reset()
+            if flush is not None:
+                flush()
             invoke("cnrtPlaceNotifier", marks[0], stream_ptr)
             launch()
             invoke("cnrtPlaceNotifier", marks[1], stream_ptr)
@@ -252,9 +300,19 @@ class MluDeviceAdapter(DeviceAdapter):
             call.synchronize = stream.synchronize
         if call.native_measure is None:
             restore = call.reset if reset is _UNSET else reset
-            call.native_measure = lambda settings: cnrt_timer(
-                call.launch, stream, settings, reset=restore
-            )
+
+            def _measure(settings: Any) -> list[float]:
+                with torch.mlu.device(call.device):
+                    flush_fn = _mlu_flush(torch, call, stream, settings)
+                    return cnrt_timer(
+                        call.launch,
+                        stream,
+                        settings,
+                        reset=restore,
+                        flush=flush_fn,
+                    )
+
+            call.native_measure = _measure
             call.timing = "cnrt_notifier"
         orig_res = call.result
         call.result = lambda: map_leaves(

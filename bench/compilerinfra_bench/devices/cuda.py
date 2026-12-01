@@ -36,14 +36,38 @@ def cuda_event_batch(
     return [begin.elapsed_time(end) for begin, end in zip(starts, ends)]
 
 
+_CUDA_FLUSH_BUFFERS: dict[Any, Any] = {}
+
+
+def _cuda_l2_flush_buffer(torch_mod: Any, device: Any) -> tuple[Any, int]:
+    dev = torch_mod.device(device)
+    if getattr(dev, "index", None) is None and hasattr(torch_mod.cuda, "current_device"):
+        dev = torch_mod.device("cuda", torch_mod.cuda.current_device())
+    properties = torch_mod.cuda.get_device_properties(dev)
+    l2_bytes = int(
+        getattr(properties, "L2_cache_size", 0)
+        or getattr(properties, "l2_cache_size", 0)
+        or 0
+    )
+    size = max(256 * 1024 * 1024, 2 * l2_bytes)
+    words = (size + 3) // 4
+    cache = _CUDA_FLUSH_BUFFERS.get(dev)
+    if cache is None or cache.numel() < words:
+        cache = torch_mod.empty(words, dtype=torch_mod.int32, device=dev)
+        _CUDA_FLUSH_BUFFERS[dev] = cache
+    return cache, l2_bytes
+
+
 def _cuda_flush(torch_mod: Any, call: Any, settings: Any) -> Callable[[], Any]:
-    if settings.cache == "warm":
+    if getattr(settings, "cache", "flush") == "warm":
         call.metadata["cache_policy"] = "warm"
         return lambda: None
-    properties = torch_mod.cuda.get_device_properties(call.device)
-    size = max(256 * 1024 * 1024, 2 * getattr(properties, "L2_cache_size", 0))
-    cache = torch_mod.empty((size + 3) // 4, dtype=torch_mod.int32, device=call.device)
-    call.metadata.update(cache_policy="flush_l2", cache_bytes=cache.numel() * 4)
+    cache, l2_bytes = _cuda_l2_flush_buffer(torch_mod, call.device)
+    call.metadata.update(
+        cache_policy="flush_l2",
+        cache_bytes=cache.numel() * 4,
+        l2_cache_bytes=l2_bytes,
+    )
     return cache.zero_
 
 
@@ -75,9 +99,10 @@ def _measure_graph(call: Any, settings: Any, flush: Callable[[], Any], torch_mod
     call.metadata.update(timing_boundary="graph_event_nodes", graph_calls_per_replay=1)
 
     def replay() -> None:
-        reset_call(call)
-        flush()
-        graph.replay()
+        with torch_mod.cuda.stream(stream):
+            reset_call(call)
+            flush()
+            graph.replay()
         end.synchronize()
 
     replay()
