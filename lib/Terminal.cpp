@@ -1,12 +1,5 @@
 #include "compilerinfra/Assembly.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
-#include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
-#include "mlir/Target/LLVMIR/Export.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/IR/LLVMContext.h"
-#include "llvm/IR/Module.h"
-#include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cctype>
 
@@ -384,13 +377,6 @@ llvm::Error TargetProfile::checkImplementationForOp(llvm::StringRef key,
   return llvm::Error::success();
 }
 
-TerminalPrinter TerminalPrinter::llvmIR(PackageFn package) {
-  TerminalPrinter printer;
-  printer.mode = Mode::LLVMIR;
-  printer.package = std::move(package);
-  return printer;
-}
-
 LogicalResult TerminalPrinter::verify(Operation *root,
                                       const TargetProfile &target) const {
   if (mode == Mode::LLVMIR) {
@@ -523,34 +509,18 @@ llvm::Error TerminalPrinter::emit(Operation *root,
     if (!mod)
       return llvm::createStringError(
           "llvmir terminal emission requires a builtin.module root");
-    DialectRegistry registry;
-    mlir::registerBuiltinDialectTranslation(registry);
-    mlir::registerLLVMDialectTranslation(registry);
-    mod->getContext()->appendDialectRegistry(registry);
-
-    llvm::LLVMContext llvmContext;
-    std::unique_ptr<llvm::Module> llvmModule =
-        mlir::translateModuleToLLVMIR(mod, llvmContext);
-    if (!llvmModule)
+    if (!llvmTranslate)
       return llvm::createStringError(
-          "failed to translate terminal MLIR module to LLVM IR");
-    std::string verifyErr;
-    llvm::raw_string_ostream verifyStream(verifyErr);
-    if (llvm::verifyModule(*llvmModule, &verifyStream))
-      return llvm::createStringError("invalid translated LLVM IR: " +
-                                     verifyStream.str());
-
-    std::string llvmText;
-    llvm::raw_string_ostream llvmStream(llvmText);
-    llvmModule->print(llvmStream, nullptr);
-    llvmStream.flush();
-
+          "llvmir terminal printer must be constructed via TerminalPrinter::llvmIR");
+    auto llvmText = llvmTranslate(mod);
+    if (!llvmText)
+      return llvmText.takeError();
     if (package) {
       std::map<std::string, std::string> files = runtimeSources;
-      files["module.ll"] = std::move(llvmText);
+      files["module.ll"] = std::move(*llvmText);
       return package(root->getAttrDictionary(), files, out);
     }
-    out << llvmText;
+    out << *llvmText;
     return llvm::Error::success();
   }
   PrintContext ctx;

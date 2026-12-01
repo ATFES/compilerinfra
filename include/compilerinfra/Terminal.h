@@ -161,6 +161,9 @@ struct TerminalPrinter {
   static TerminalPrinter llvmIR(PackageFn package = {});
   mlir::LogicalResult verify(mlir::Operation *, const TargetProfile &) const;
   llvm::Error emit(mlir::Operation *, llvm::raw_pwrite_stream &) const;
+
+private:
+  std::function<llvm::Expected<std::string>(mlir::ModuleOp)> llvmTranslate;
 };
 
 enum class Reuse { Native, Vendor, Library };

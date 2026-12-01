@@ -38,7 +38,7 @@ if(NOT COMPILERINFRA_LINK_MLIR_DYLIB AND TARGET LLVMSupport)
     endif()
   endforeach()
 endif()
-add_library(CompilerInfraCore STATIC lib/Assembly.cpp lib/Contract.cpp lib/Cost.cpp lib/Compiler.cpp lib/Decision.cpp lib/Proofs.cpp lib/Session.cpp lib/Terminal.cpp)
+add_library(CompilerInfraCore STATIC lib/Assembly.cpp lib/Contract.cpp lib/Cost.cpp lib/Compiler.cpp lib/Decision.cpp lib/LLVMIR.cpp lib/Proofs.cpp lib/Session.cpp lib/Terminal.cpp)
 add_library(CompilerInfra::Core ALIAS CompilerInfraCore)
 set_target_properties(CompilerInfraCore PROPERTIES EXPORT_NAME Core POSITION_INDEPENDENT_CODE ON)
 target_compile_features(CompilerInfraCore PUBLIC cxx_std_17)
@@ -55,9 +55,21 @@ if(COMPILERINFRA_LINK_MLIR_DYLIB)
 else()
   target_link_libraries(CompilerInfraCore PUBLIC
     MLIRParser MLIRBytecodeWriter MLIRPass MLIRAnalysis MLIRArithDialect
-    MLIRLLVMDialect MLIRBuiltinToLLVMIRTranslation MLIRLLVMToLLVMIRTranslation
-    MLIRTargetLLVMIRExport MLIRInferIntRangeInterface MLIRLoopLikeInterface
-    MLIRSideEffectInterfaces MLIRViewLikeInterface MLIRIR LLVMSupport)
+    MLIRInferIntRangeInterface MLIRLoopLikeInterface MLIRSideEffectInterfaces
+    MLIRViewLikeInterface MLIRIR LLVMSupport)
+endif()
+
+add_library(CompilerInfraLLVMIR INTERFACE)
+add_library(CompilerInfra::LLVMIR ALIAS CompilerInfraLLVMIR)
+set_target_properties(CompilerInfraLLVMIR PROPERTIES EXPORT_NAME LLVMIR)
+target_link_libraries(CompilerInfraLLVMIR INTERFACE CompilerInfraCore)
+if(COMPILERINFRA_LINK_MLIR_DYLIB)
+  target_link_libraries(CompilerInfraLLVMIR INTERFACE MLIR LLVM)
+else()
+  target_link_libraries(CompilerInfraLLVMIR INTERFACE
+    MLIRLLVMDialect MLIRBuiltinToLLVMIRTranslation
+    MLIRLLVMToLLVMIRTranslation MLIRTargetLLVMIRExport
+    LLVMFrontendOpenMP LLVMTransformUtils)
 endif()
 
 option(COMPILERINFRA_BUILD_TESTS "Build CompilerInfra SDK unit tests" OFF)
@@ -79,6 +91,9 @@ if(standalone AND COMPILERINFRA_BUILD_TESTS)
       target_link_libraries(ci-${_ci_test_name}-tests PRIVATE CompilerInfraCore
         MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect MLIRTensorDialect
         MLIRVectorDialect)
+      if(_ci_test_name STREQUAL "terminal")
+        target_link_libraries(ci-${_ci_test_name}-tests PRIVATE CompilerInfraLLVMIR)
+      endif()
     endif()
     add_test(NAME ci-${_ci_test_name}-tests COMMAND ci-${_ci_test_name}-tests)
   endforeach()
@@ -111,7 +126,7 @@ set(config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/CompilerInfra")
 configure_package_config_file(cmake/CompilerInfraConfig.cmake.in
   "${CMAKE_CURRENT_BINARY_DIR}/CompilerInfraConfig.cmake"
   INSTALL_DESTINATION "${config_dir}")
-install(TARGETS CompilerInfraCore CompilerInfraRuntime ${development_target} EXPORT CompilerInfraTargets
+install(TARGETS CompilerInfraCore CompilerInfraLLVMIR CompilerInfraRuntime ${development_target} EXPORT CompilerInfraTargets
   LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
