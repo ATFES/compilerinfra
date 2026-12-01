@@ -34,30 +34,58 @@ def _thread_lock_for(path: Path) -> threading.RLock:
         return lock
 
 
+def _pid_holds_flock(pid_dir: str, target_id: tuple[int, int]) -> bool:
+    fd_dir = f"{pid_dir}/fd"
+    fdinfo_dir = f"{pid_dir}/fdinfo"
+    try:
+        entries = os.listdir(fd_dir)
+    except OSError:
+        return False
+    for fd_name in entries:
+        if not fd_name.isdigit():
+            continue
+        try:
+            st = os.stat(f"{fd_dir}/{fd_name}")
+            if (st.st_dev, st.st_ino) != target_id:
+                continue
+            with open(f"{fdinfo_dir}/{fd_name}", "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith("lock:") and "FLOCK" in line:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _parent_pid(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("PPid:"):
+                    return int(line.split()[1])
+    except Exception:
+        return 0
+    return 0
+
+
 def _process_holds_flock(path: Path) -> bool:
-    """Return True if an open file descriptor in this process already holds a flock on `path`."""
+    """Return True if this process or an ancestor (e.g. outer `flock` across `close_fds=True`) holds `path`."""
     if not (os.path.isdir("/proc/self/fd") and os.path.isdir("/proc/self/fdinfo")):
         return False
     try:
         target = path.stat()
     except OSError:
         return False
-    try:
-        for fd_name in os.listdir("/proc/self/fd"):
-            if not fd_name.isdigit():
-                continue
-            try:
-                st = os.stat(f"/proc/self/fd/{fd_name}")
-                if (st.st_dev, st.st_ino) != (target.st_dev, target.st_ino):
-                    continue
-                with open(f"/proc/self/fdinfo/{fd_name}", "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        if line.startswith("lock:") and "FLOCK" in line:
-                            return True
-            except OSError:
-                continue
-    except OSError:
-        return False
+    target_id = (target.st_dev, target.st_ino)
+    if _pid_holds_flock("/proc/self", target_id):
+        return True
+    seen: set[int] = {os.getpid()}
+    pid = _parent_pid(os.getpid())
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        if _pid_holds_flock(f"/proc/{pid}", target_id):
+            return True
+        pid = _parent_pid(pid)
     return False
 
 
