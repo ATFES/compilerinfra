@@ -1,5 +1,12 @@
 #include "compilerinfra/Assembly.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
+#include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
+#include "mlir/Target/LLVMIR/Export.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cctype>
 
@@ -377,8 +384,60 @@ llvm::Error TargetProfile::checkImplementationForOp(llvm::StringRef key,
   return llvm::Error::success();
 }
 
+TerminalPrinter TerminalPrinter::llvmIR(PackageFn package) {
+  TerminalPrinter printer;
+  printer.mode = Mode::LLVMIR;
+  printer.package = std::move(package);
+  return printer;
+}
+
 LogicalResult TerminalPrinter::verify(Operation *root,
                                       const TargetProfile &target) const {
+  if (mode == Mode::LLVMIR) {
+    if (!operations.empty())
+      return root->emitError(
+          "llvmir terminal printer must not declare operation print rules");
+    if (!llvm::isa<ModuleOp>(root))
+      return root->emitError(
+          "llvmir terminal emission requires a builtin.module root");
+    return success(
+        !root->walk<WalkOrder::PreOrder>([&](Operation *op) {
+               auto opName = op->getName().getStringRef().str();
+               llvm::StringRef dialect = op->getName().getDialectNamespace();
+               if (!llvm::isa<ModuleOp>(op) && dialect != "llvm") {
+                 op->emitError(
+                     "unlowered non-llvm operation in llvmir terminal module: ")
+                     << opName;
+                 return WalkResult::interrupt();
+               }
+               if (failed(verifyContractOp(op, target)))
+                 return WalkResult::interrupt();
+               auto binding = op->getAttrOfType<StringAttr>("ci.implementation");
+               if (!binding) {
+                 if (opName != "llvm.call" &&
+                     target.implementationOps.count(opName)) {
+                   op->emitError(
+                       "terminal operation requires a bound implementation");
+                   return WalkResult::interrupt();
+                 }
+                 return WalkResult::advance();
+               }
+               auto key = binding.getValue().str();
+               if (auto err = target.checkImplementationForOp(key, op)) {
+                 op->emitError() << llvm::toString(std::move(err));
+                 return WalkResult::interrupt();
+               }
+               auto &contract = target.implementations.at(key);
+               if (contract.operation != opName ||
+                   failed(verifyBoundContract(op, contract, target))) {
+                 op->emitError("operation does not satisfy implementation ")
+                     << key;
+                 return WalkResult::interrupt();
+               }
+               return WalkResult::advance();
+             })
+             .wasInterrupted());
+  }
   return success(
       !root->walk([&](Operation *op) {
              auto opName = op->getName().getStringRef().str();
@@ -456,6 +515,44 @@ static llvm::Error visit(const TerminalPrinter &printer, Operation &op,
 
 llvm::Error TerminalPrinter::emit(Operation *root,
                                   llvm::raw_pwrite_stream &out) const {
+  if (mode == Mode::LLVMIR) {
+    if (!operations.empty())
+      return llvm::createStringError(
+          "llvmir terminal printer must not declare operation print rules");
+    auto mod = llvm::dyn_cast<ModuleOp>(root);
+    if (!mod)
+      return llvm::createStringError(
+          "llvmir terminal emission requires a builtin.module root");
+    DialectRegistry registry;
+    mlir::registerBuiltinDialectTranslation(registry);
+    mlir::registerLLVMDialectTranslation(registry);
+    mod->getContext()->appendDialectRegistry(registry);
+
+    llvm::LLVMContext llvmContext;
+    std::unique_ptr<llvm::Module> llvmModule =
+        mlir::translateModuleToLLVMIR(mod, llvmContext);
+    if (!llvmModule)
+      return llvm::createStringError(
+          "failed to translate terminal MLIR module to LLVM IR");
+    std::string verifyErr;
+    llvm::raw_string_ostream verifyStream(verifyErr);
+    if (llvm::verifyModule(*llvmModule, &verifyStream))
+      return llvm::createStringError("invalid translated LLVM IR: " +
+                                     verifyStream.str());
+
+    std::string llvmText;
+    llvm::raw_string_ostream llvmStream(llvmText);
+    llvmModule->print(llvmStream, nullptr);
+    llvmStream.flush();
+
+    if (package) {
+      std::map<std::string, std::string> files = runtimeSources;
+      files["module.ll"] = std::move(llvmText);
+      return package(root->getAttrDictionary(), files, out);
+    }
+    out << llvmText;
+    return llvm::Error::success();
+  }
   PrintContext ctx;
   ctx.sources = &runtimeSources;
   if (auto e = visit(*this, *root, ctx))

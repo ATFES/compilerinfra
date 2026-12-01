@@ -123,7 +123,7 @@ void testTailDimensionProofs(MLIRContext &ctx) {
         %lim128 = arith.constant dense<128> : vector<16xindex>
         scf.for %blk = %c0 to %c8 step %c1 {
           %off_aligned = arith.muli %blk, %c16 : index
-          %splat = "vector.splat"(%off_aligned) : (index) -> vector<16xindex>
+          %splat = "vector.broadcast"(%off_aligned) : (index) -> vector<16xindex>
           %coords = arith.addi %splat, %ramp : vector<16xindex>
           %good_mask = arith.cmpi slt, %coords, %lim120 : vector<16xindex>
           %bad_mask  = arith.cmpi slt, %coords, %lim128 : vector<16xindex>
@@ -204,7 +204,7 @@ void testTailDimensionProofs(MLIRContext &ctx) {
         %off_ok   = arith.index_cast %zext_ok  : i32 to index
 
         %off120_i8 = arith.constant 120 : i8
-        %splat120 = "vector.splat"(%off120_i8) : (i8) -> vector<16xi8>
+        %splat120 = "vector.broadcast"(%off120_i8) : (i8) -> vector<16xi8>
         %ramp_i8 = arith.constant dense<[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]> : vector<16xi8>
         %lim120_i8 = arith.constant dense<120> : vector<16xi8>
         %wrap_coords = arith.addi %splat120, %ramp_i8 : vector<16xi8>
@@ -329,7 +329,7 @@ void testOpAndValueDerivedTailProofs(MLIRContext &ctx) {
         %lim128 = arith.constant dense<128> : vector<16xindex>
         %ramp = vector.step : vector<16xindex>
         scf.for %off = %c0 to %c128 step %c16 {
-          %splat = vector.splat %off : vector<16xindex>
+          %splat = vector.broadcast %off : index to vector<16xindex>
           %coords = arith.addi %splat, %ramp : vector<16xindex>
           %good_mask = arith.cmpi slt, %coords, %lim120 : vector<16xindex>
           %bad_mask  = arith.cmpi slt, %coords, %lim128 : vector<16xindex>

@@ -33,8 +33,14 @@ Compiler::Compiler(std::shared_ptr<const Definition> definition)
     : definition(std::move(definition)) {}
 
 static llvm::Error validateExit(const Exit &exit) {
-  if (!exit.printer.package || exit.printer.operations.empty())
+  if (exit.printer.mode == TerminalPrinter::Mode::LLVMIR) {
+    if (!exit.printer.operations.empty())
+      return createStringError(
+          "llvmir terminal printer must not declare print rules for exit " +
+          exit.name);
+  } else if (!exit.printer.package || exit.printer.operations.empty()) {
     return createStringError("missing terminal printer for exit " + exit.name);
+  }
 
   llvm::StringSet<> stageNames;
   llvm::StringSet<> slotNames;

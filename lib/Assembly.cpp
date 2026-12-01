@@ -150,9 +150,12 @@ llvm::Error collect(const Object &manifest, const Unit &u, Components &c) {
     c.boundaries[at] = &b;
   }
   if (u.exit) {
-    if (owner != "exits/" + node || u.id != field(*n, "unit") ||
-        !u.exit->value.terminal.package ||
-        u.exit->value.terminal.operations.empty())
+    const auto &term = u.exit->value.terminal;
+    bool validTerminal =
+        term.mode == TerminalPrinter::Mode::LLVMIR
+            ? term.operations.empty()
+            : (bool(term.package) && !term.operations.empty());
+    if (owner != "exits/" + node || u.id != field(*n, "unit") || !validTerminal)
       return createStringError(u.id + ": invalid exit implementation");
     auto at = field(*manifest.getObject("exits")->getObject(node), "at");
     if (auto e = c.record(owner, u.id, at, "exit", u.exit->source))
@@ -742,14 +745,25 @@ llvm::Expected<Compiler> Assembly::link(const Object &manifest,
       t.name = name;
       t.dependencies = profile->dependencies;
       auto printer = implementation.terminal;
-      if (!printer.package || printer.operations.empty() ||
-          llvm::any_of(printer.operations, [](const auto &p) {
-            return p.first.empty() || !p.second;
-          }))
-        return createStringError(name + ": incomplete terminal printer");
-      for (auto &op : profile->implementationOps)
-        if (!printer.operations.count(op))
-          return createStringError(name + ": no print rule for " + op);
+      if (printer.mode == TerminalPrinter::Mode::LLVMIR) {
+        if (!printer.operations.empty())
+          return createStringError(
+              name + ": llvmir terminal printer must not declare print rules");
+        for (auto &op : profile->implementationOps)
+          if (!llvm::StringRef(op).starts_with("llvm."))
+            return createStringError(
+                name + ": llvmir implementation must target an llvm.* op: " +
+                op);
+      } else {
+        if (!printer.package || printer.operations.empty() ||
+            llvm::any_of(printer.operations, [](const auto &p) {
+              return p.first.empty() || !p.second;
+            }))
+          return createStringError(name + ": incomplete terminal printer");
+        for (auto &op : profile->implementationOps)
+          if (!printer.operations.count(op))
+            return createStringError(name + ": no print rule for " + op);
+      }
       for (auto &[key, contract] : profile->implementations) {
         printer.implementationSymbols.emplace(key, contract.symbol);
         if (contract.source != ImplementationSource::Runtime)
@@ -766,6 +780,8 @@ llvm::Expected<Compiler> Assembly::link(const Object &manifest,
                                    contract.resource);
         printer.runtimeSources.emplace(key, text->str());
       }
+      (*status)["terminal_mode"] =
+          printer.mode == TerminalPrinter::Mode::LLVMIR ? "llvmir" : "rules";
       {
         unsigned declCount = 0, localCount = 0;
         Array customOps;

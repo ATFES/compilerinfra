@@ -147,13 +147,18 @@ private:
 };
 
 struct TerminalPrinter {
+  enum class Mode : uint8_t { Rules, LLVMIR };
+  using PackageFn = std::function<llvm::Error(
+      mlir::DictionaryAttr, const std::map<std::string, std::string> &,
+      llvm::raw_pwrite_stream &)>;
+
   std::map<std::string, std::string> runtimeSources;
   std::map<std::string, std::string> implementationSymbols;
   std::map<std::string, PrintRule> operations;
-  std::function<llvm::Error(mlir::DictionaryAttr,
-                            const std::map<std::string, std::string> &,
-                            llvm::raw_pwrite_stream &)>
-      package;
+  PackageFn package;
+  Mode mode = Mode::Rules;
+
+  static TerminalPrinter llvmIR(PackageFn package = {});
   mlir::LogicalResult verify(mlir::Operation *, const TargetProfile &) const;
   llvm::Error emit(mlir::Operation *, llvm::raw_pwrite_stream &) const;
 };

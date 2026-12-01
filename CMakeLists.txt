@@ -55,8 +55,9 @@ if(COMPILERINFRA_LINK_MLIR_DYLIB)
 else()
   target_link_libraries(CompilerInfraCore PUBLIC
     MLIRParser MLIRBytecodeWriter MLIRPass MLIRAnalysis MLIRArithDialect
-    MLIRInferIntRangeInterface MLIRLoopLikeInterface MLIRSideEffectInterfaces
-    MLIRViewLikeInterface MLIRIR LLVMSupport)
+    MLIRLLVMDialect MLIRBuiltinToLLVMIRTranslation MLIRLLVMToLLVMIRTranslation
+    MLIRTargetLLVMIRExport MLIRInferIntRangeInterface MLIRLoopLikeInterface
+    MLIRSideEffectInterfaces MLIRViewLikeInterface MLIRIR LLVMSupport)
 endif()
 
 option(COMPILERINFRA_BUILD_TESTS "Build CompilerInfra SDK unit tests" OFF)

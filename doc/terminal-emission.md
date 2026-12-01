@@ -11,7 +11,10 @@
 | 出口 ABI 与地址合法化 | 参数、结果、launch/host 入口、每个 writeback 的投影和有效域。地址默认使用 i64，先扩展再乘加。仅由持有静态范围证明的优化 pass 收窄，证明覆盖负步长、间接索引和尾部的中间值。委托给下游的 array view、block pointer 或 tile index 以该粒度的 IR 操作表达，标明索引宽度、单位和约束。 |
 | 实现选择与物化 | 选中的实现符号、匹配的 typed operands/results、已绑定的行参数和所需依赖。被多个操作观察的准备、同步、状态更新、尾处理和释放都占有自己的 IR 位置。 |
 
-**打印接口。** 出口登记可接受的 op 和打印规则。框架负责遍历 module、函数、block、region 和终结符，管理 SSA 名字、块标签、缩进、符号引用、源码位置及诊断。结构 op 提供局部语法（含 region 前后的语法与块参数／结果绑定），框架按 IR 的语义顺序在这些位置逐一递归，各 region、block、op 恰好访问一次。显式分支打印其 successor，绝不把 CFG 的静态打印次序当作运行次序。叶规则只接收本 op 的已解析属性、操作数／结果和已绑定符号。内建表达式可内联；跨 op 重排、克隆或分配在 legalize 完成。一个栈上临时、一次设备写回或一个新 barrier 都不能因打印回调看到了兄弟 op 才出现。
+**打印与原生 LLVM IR 发射接口。** `TerminalPrinter` 提供两种一等终端模式（在 `inspect` 中报告为 `"terminal_mode": "rules" | "llvmir"`）：
+
+- **`Mode::Rules`（默认，逐操作局部打印规则）**：出口登记可接受的 op 和打印规则。框架负责遍历 module、函数、block、region 和终结符，管理 SSA 名字、块标签、缩进、符号引用、源码位置及诊断。结构 op 提供局部语法（含 region 前后的语法与块参数／结果绑定），框架按 IR 的语义顺序在这些位置逐一递归，各 region、block、op 恰好访问一次。显式分支打印其 successor，绝不把 CFG 的静态打印次序当作运行次序。叶规则只接收本 op 的已解析属性、操作数／结果和已绑定符号。内建表达式可内联；跨 op 重排、克隆或分配在 legalize 完成。一个栈上临时、一次设备写回或一个新 barrier 都不能因打印回调看到了兄弟 op 才出现。
+- **`Mode::LLVMIR`（`TerminalPrinter::llvmIR(...)`，原生 MLIR→LLVM IR 翻译出口）**：用于终端边界已完成向 MLIR `llvm` 方言全量合法化的出口。该模式要求 `operations` 为空（不开任意 `Operation&` 整 module 自定义发射后门）；`TerminalPrinter::verify` 严格核验 `ModuleOp` 内所有嵌套操作只能是 `builtin.module` 或属于 `llvm` 方言（任何残留的 `arith`、`func`、`scf`、`builtin.unrealized_conversion_cast` 等非 `llvm` 操作均带 location 就地报错），并对携带 `ci.implementation` 的调用照常执行 `TargetProfile::checkImplementationForOp` 与类型合同校验。`TerminalPrinter::emit` 注册 `builtin` 与 `llvm` 方言翻译并调用官方 `mlir::translateModuleToLLVMIR` 生成经 `llvm::verifyModule` 校验的 `.ll` 文本；若设置了 `package` 回调，则将 `{"module.ll": llvmText}` 与 `runtimeSources` 一并交由 `package` 封装，否则直接写出 `.ll` 文本。
 
 **多文件产物。** 若出口产生 host 与多个内核，终端 module 以具名符号／region 表示各自的有序程序以及它们的调用 ABI。框架逐个输出，出口封装器只接收已打印的片段、入口、行、guard、符号和版本化 ABI 以组装既有交付格式。封装器没有访问整 module 或改写执行文本的接口。可直接交付 MLIR 的出口优先使用 MLIR 的已有打印／字节码能力。
 
