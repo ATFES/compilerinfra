@@ -386,3 +386,274 @@ def test_fp64_mode_preserves_untruncated_intermediate_across_narrow_roundtrips()
     verdict = evaluate_outputs(fused_fp32, expected, fp64_expected)
     assert verdict.passed, verdict.summary
 
+
+class _FakeSpecCompiler:
+    """Minimal Compiler double exercising AST capture and MLIR boundary verification."""
+
+    def root_ir(self, source: bytes) -> bytes:
+        import ast
+
+        mod = ast.parse(source.decode("utf-8"))
+        if len(mod.body) != 1 or not isinstance(mod.body[0], ast.FunctionDef):
+            raise ValueError("expected one kernel definition")
+        fn = mod.body[0]
+        lines = ["module {"]
+        for stmt in fn.body:
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                call = stmt.value
+                op_name = getattr(call.func, "attr", getattr(call.func, "id", ""))
+                if op_name == "unsupported_frontend":
+                    raise ValueError(f"unsupported frontend construct {op_name}")
+                lines.append(
+                    f'  "kir.{op_name}"() : () -> () loc("{fn.name}":{stmt.lineno}:{stmt.col_offset + 1})'
+                )
+        lines.append("}")
+        return ("\n".join(lines) + "\n").encode("utf-8")
+
+    def compile(
+        self,
+        source: bytes,
+        *,
+        exit: str,
+        through: str | None = None,
+        text: bool = False,
+        **_kwargs,
+    ) -> bytes:
+        from compilerinfra import CompilationError
+
+        assert text is True
+        ir_text = source.decode("utf-8")
+        for idx, raw_line in enumerate(ir_text.splitlines(), start=1):
+            stripped = raw_line.strip()
+            if '"kir.bad_boundary"' in stripped:
+                loc_idx = stripped.find("loc(")
+                loc_str = stripped[loc_idx:] if loc_idx != -1 else f'loc("-":{idx}:3)'
+                raise CompilationError(
+                    {
+                        "compilation_id": "cid-spec-test",
+                        "error": (
+                            f"{exit}: invalid IR at output boundary '{through}'\n"
+                            f"{loc_str}: operation 'kir.bad_boundary' violates {through} contract"
+                        ),
+                    }
+                )
+            if '"bad.mlir_op"' in stripped:
+                raise CompilationError(
+                    {
+                        "compilation_id": "cid-mlir-test",
+                        "error": f'loc("-":{idx}:5): unknown operation \'bad.mlir_op\' at {through}',
+                    }
+                )
+        return source
+
+
+def test_verify_markdown_spec_passes_and_filters_sections(tmp_path: Path):
+    from compilerinfra import SpecVerificationError, verify_markdown_spec
+
+    spec = tmp_path / "design.md"
+    spec.write_text(
+        "# Design Spec\n"
+        "\n"
+        "Prose introduction.\n"
+        "\n"
+        "## 五个作者程序\n"
+        "\n"
+        "### 1．Stable softmax\n"
+        "\n"
+        "```python\n"
+        "import demo_dsl as I\n"
+        "\n"
+        "@I.kernel\n"
+        "def softmax():\n"
+        "    I.reduce_max()\n"
+        "    I.normalize()\n"
+        "```\n"
+        "\n"
+        "```python no-verify\n"
+        "def draft_only():\n"
+        "    I.bad_boundary()\n"
+        "```\n"
+        "\n"
+        "## Unverified Appendix\n"
+        "\n"
+        "```python\n"
+        "def broken_appendix():\n"
+        "    I.bad_boundary()\n"
+        "```\n",
+        encoding="utf-8",
+    )
+
+    compiler = _FakeSpecCompiler()
+    report = verify_markdown_spec(
+        spec,
+        compiler,
+        exit_name="weft",
+        through="kir@canonical",
+        fence="python",
+        section="五个作者程序",
+    )
+    assert report["verified_count"] == 1
+    assert report["blocks"][0]["fence_line"] == 9
+    assert report["blocks"][0]["start_line"] == 10
+    assert report["blocks"][0]["end_line"] == 15
+
+    with pytest.raises(SpecVerificationError) as exc_info:
+        verify_markdown_spec(
+            spec,
+            compiler,
+            exit_name="weft",
+            through="kir@canonical",
+            fence="python",
+        )
+    # Line 27 is `    I.bad_boundary()` inside `broken_appendix`.
+    assert exc_info.value.line == 27
+    assert str(exc_info.value).startswith(f"{spec.resolve()}:27:5:")
+    assert "kir.bad_boundary" in str(exc_info.value)
+
+
+def test_verify_markdown_spec_maps_syntax_frontend_and_mlir_lines(tmp_path: Path):
+    from compilerinfra import SpecVerificationError, verify_markdown_spec
+
+    compiler = _FakeSpecCompiler()
+
+    bad_syntax = tmp_path / "bad_syntax.md"
+    bad_syntax.write_text(
+        "# Spec\n"
+        "\n"
+        "```python\n"
+        "def ok_header():\n"
+        "    x = (\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SpecVerificationError) as syn_exc:
+        verify_markdown_spec(
+            bad_syntax, compiler, exit_name="weft", through="kir@canonical"
+        )
+    assert syn_exc.value.line == 5
+    assert "SyntaxError" in str(syn_exc.value)
+
+    bad_frontend = tmp_path / "bad_frontend.md"
+    bad_frontend.write_text(
+        "# Spec\n"
+        "Intro line 2\n"
+        "Intro line 3\n"
+        "```python\n"
+        "import demo_dsl as I\n"
+        "\n"
+        "def ker():\n"
+        "    I.reduce_max()\n"
+        "    I.unsupported_frontend()\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SpecVerificationError) as fe_exc:
+        verify_markdown_spec(
+            bad_frontend, compiler, exit_name="weft", through="kir@canonical"
+        )
+    assert fe_exc.value.line == 9
+    assert fe_exc.value.column == 5
+    assert "unsupported_frontend" in str(fe_exc.value)
+
+    bad_mlir = tmp_path / "bad_mlir.md"
+    bad_mlir.write_text(
+        "# IR Spec\n"
+        "\n"
+        "```mlir\n"
+        "module {\n"
+        '  "kir.ok"() : () -> ()\n'
+        '  "bad.mlir_op"() : () -> ()\n'
+        "}\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SpecVerificationError) as mlir_exc:
+        verify_markdown_spec(
+            bad_mlir,
+            compiler,
+            exit_name="weft",
+            through="kir@canonical",
+            fence="mlir",
+        )
+    assert mlir_exc.value.line == 6
+    assert str(mlir_exc.value).startswith(f"{bad_mlir.resolve()}:6:5:")
+
+
+def test_compilerinfra_dev_verify_spec_cli_and_catalog(tmp_path: Path, monkeypatch, capsys):
+    agent_dir = str(Path(__file__).resolve().parents[1] / "agent")
+    if agent_dir not in sys.path:
+        sys.path.insert(0, agent_dir)
+    import compilerinfra_agent
+    from compilerinfra import verify_markdown_spec
+    from compilerinfra_dev.actions import Catalog
+
+    spec = tmp_path / "cli_spec.md"
+    spec.write_text(
+        "# CLI Spec\n"
+        "\n"
+        "```python\n"
+        "def ok_kernel():\n"
+        "    I.reduce_max()\n"
+        "```\n",
+        encoding="utf-8",
+    )
+
+    class _DummyScope:
+        workspace = tmp_path
+        profile = "development"
+        values = {}
+        base_key = "k0"
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def verify_spec(self, markdown_path, exit_name, through, *, id="base", fence="python", section=None):
+            assert id == "base"
+            return verify_markdown_spec(
+                markdown_path,
+                _FakeSpecCompiler(),
+                exit_name=exit_name,
+                through=through,
+                fence=fence,
+                section=section,
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(compilerinfra_agent, "Scope", _DummyScope)
+    rc = compilerinfra_agent._run_verify_spec_cli(
+        [str(spec), "--exit", "weft", "--through", "kir@canonical"]
+    )
+    assert rc == 0
+    out_json = capsys.readouterr().out
+    assert '"verified_count": 1' in out_json
+
+    bad_spec = tmp_path / "cli_bad.md"
+    bad_spec.write_text(
+        "# Broken\n"
+        "\n"
+        "```python\n"
+        "def bad():\n"
+        "    I.bad_boundary()\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    rc_bad = compilerinfra_agent._run_verify_spec_cli(
+        [str(bad_spec), "--exit", "weft", "--through", "kir@canonical"]
+    )
+    assert rc_bad == 1
+    err_text = capsys.readouterr().err
+    assert f"{bad_spec.resolve()}:5:5:" in err_text
+
+    cat = Catalog(_DummyScope())
+    schemas = cat.schemas()
+    assert "verify-spec" in schemas
+    assert set(schemas["verify-spec"]["parameters"]["required"]) >= {
+        "markdown_path",
+        "exit_name",
+        "through",
+    }
+
+
+

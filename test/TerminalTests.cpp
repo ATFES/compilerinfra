@@ -274,7 +274,8 @@ void testLinkedLLVMIRCompiler() {
       InstalledProduct::link(assembly, *manifestVal.getAsObject(), emptyCfg));
   const auto *x86Status = linked.describe().getObject("exits")->getObject("x86");
   if (!x86Status || x86Status->getBoolean("valid") != true ||
-      x86Status->getString("terminal_mode") != "llvmir")
+      x86Status->getString("terminal_mode") != "llvmir" ||
+      x86Status->getBoolean("strict_typed_terminal_attrs") != true)
     std::abort();
 
   llvm::StringRef ir = R"mlir(
@@ -291,6 +292,250 @@ void testLinkedLLVMIRCompiler() {
   if (!llOut.contains("define i32 @vec_add(i32"))
     std::abort();
 }
+void testStrictTypedTerminalAttrs() {
+  DialectRegistry registry;
+  registry.insert<arith::ArithDialect, func::FuncDialect, LLVM::LLVMDialect>();
+  MLIRContext ctx(registry);
+  ctx.loadAllAvailableDialects();
+  ctx.allowUnregisteredDialects();
+
+  TargetProfile target;
+  target.name = "demo";
+  target.reuse = Reuse::Vendor;
+  ImplementationContract atomicImpl;
+  atomicImpl.name = "atomic";
+  atomicImpl.operation = "demo.atomic_add";
+  atomicImpl.symbol = "__demo_atomic_add";
+  atomicImpl.source = ImplementationSource::Builtin;
+  atomicImpl.minimum = Reuse::Native;
+  atomicImpl.available = [](const TargetProfile &) {
+    return llvm::Error::success();
+  };
+  atomicImpl.verify = [](Operation *) { return success(); };
+  target.implementations["exits/demo::atomic"] = atomicImpl;
+  target.implementationOps.insert("demo.atomic_add");
+
+  TerminalPrinter printer;
+  printer.forbidCodeStringAttrs = true;
+  printer.allowEnumStringAttr(
+      "demo.atomic_add", "order",
+      {"relaxed", "acquire", "release", "acq_rel", "seq_cst"});
+  printer.implementationSymbols["exits/demo::atomic"] = "__demo_atomic_add";
+  printer.operations["builtin.module"] =
+      PrintRule::regionFormat("", "", "", "", false);
+  printer.operations["func.func"] =
+      PrintRule::regionFormat("fn {sym_name} {", "", "}", "", true);
+  printer.operations["demo.atomic_add"] = PrintRule::format(
+      "$r0 = {callee}<{elem_type}, {width}>($0, $1, \"{order}\");");
+  printer.operations["demo.eval"] = PrintRule::format("$r0 = {expr};");
+  printer.operations["demo.stack_alloc"] =
+      PrintRule::format("$r0 = alloc<{dtype}>({count});");
+  printer.operations["demo.panel"] = PrintRule::format("panel();");
+  printer.operations["func.return"] = PrintRule::format("return $0;");
+  printer.package = [](DictionaryAttr, const auto &files,
+                       llvm::raw_pwrite_stream &out) {
+    out << files.at("");
+    return llvm::Error::success();
+  };
+
+  // 1. Valid typed attributes (TypeAttr, SymbolRefAttr, IntegerAttr, BoolAttr,
+  // DenseI64ArrayAttr, ci.implementation, and closed-enum StringAttr) pass,
+  // while builtin.module and func.func retain module/function metadata.
+  auto validMod = parseSourceString<ModuleOp>(R"mlir(
+    module attributes {demo.target = "rv64gcv"} {
+      func.func @kernel(%ptr: index, %val: f32) -> f32 attributes {"denormal-fp-math" = "preserve-sign"} {
+        %res = "demo.atomic_add"(%ptr, %val) {
+          callee = @__atomic_f32,
+          ci.implementation = "exits/demo::atomic",
+          elem_type = f32,
+          order = "acq_rel",
+          strides = array<i64: 16, 1>,
+           aligned = true,
+          width = 4 : i64
+        } : (index, f32) -> f32
+        return %res : f32
+      }
+    }
+  )mlir",
+                                              ParserConfig(&ctx), "valid.mlir");
+  assert(validMod && "failed to parse valid strict terminal module");
+  assert(succeeded(printer.verify(validMod->getOperation(), target)));
+
+  llvm::SmallString<256> outBuf;
+  llvm::raw_svector_ostream outStream(outBuf);
+  llvm::cantFail(printer.emit(validMod->getOperation(), outStream));
+  assert(outBuf.str().contains(
+      "v2 = __atomic_f32<f32, 4>(v0, v1, \"acq_rel\");"));
+
+  auto expectVerifyFailure = [&](llvm::StringRef ir,
+                                 llvm::StringRef sourceName,
+                                 unsigned expectedLine,
+                                 llvm::StringRef expectedSubstr) {
+    auto mod = parseSourceString<ModuleOp>(ir, ParserConfig(&ctx), sourceName);
+    assert(mod && "failed to parse negative strict terminal test module");
+    std::string diagText;
+    unsigned diagLine = 0;
+    {
+      ScopedDiagnosticHandler handler(&ctx, [&](Diagnostic &d) {
+        diagText = d.str();
+        if (auto fileLoc = llvm::dyn_cast<FileLineColLoc>(d.getLocation()))
+          diagLine = fileLoc.getLine();
+        return success();
+      });
+      assert(failed(printer.verify(mod->getOperation(), target)));
+    }
+    assert(diagLine == expectedLine);
+    assert(llvm::StringRef(diagText).contains(expectedSubstr));
+  };
+
+  // 2. Reject code-fragment StringAttr with exact Location line number.
+  expectVerifyFailure(R"mlir(
+    module {
+      func.func @bad_expr(%a: i32, %b: i32) -> i32 {
+        %c = "demo.eval"(%a, %b) {expr = "$0 + $1 * 4;"} : (i32, i32) -> i32
+        return %c : i32
+      }
+    }
+  )mlir",
+                      "bad_expr.mlir", 4,
+                      "forbids unregistered StringAttr 'expr' on 'demo.eval'");
+
+  // 3. Reject erased-type StringAttr ("DType.float32" instead of TypeAttr).
+  expectVerifyFailure(R"mlir(
+    module {
+      func.func @bad_type() -> index {
+        %p = "demo.stack_alloc"() {dtype = "DType.float32", count = 16 : i64} : () -> index
+        return %p : index
+      }
+    }
+  )mlir",
+                      "bad_type.mlir", 4,
+                      "represent types with TypeAttr");
+
+  // 4. Reject out-of-set value on a registered closed-enum StringAttr.
+  expectVerifyFailure(R"mlir(
+    module {
+      func.func @bad_enum(%ptr: index, %val: f32) -> f32 {
+        %r = "demo.atomic_add"(%ptr, %val) {
+          ci.implementation = "exits/demo::atomic",
+          order = "memory_order_consume"
+        } : (index, f32) -> f32
+        return %r : f32
+      }
+    }
+  )mlir",
+                      "bad_enum.mlir", 4,
+                      "outside registered closed enum 'demo.atomic_add.order'");
+
+  // 5. Reject StringAttr smuggled inside ArrayAttr or DictionaryAttr.
+  expectVerifyFailure(R"mlir(
+    module {
+      func.func @bad_array(%x: f32) -> f32 {
+        "demo.panel"() {param_dtypes = ["f32", "bf16"]} : () -> ()
+        return %x : f32
+      }
+    }
+  )mlir",
+                      "bad_array.mlir", 4,
+                      "forbids unregistered StringAttr 'param_dtypes' on 'demo.panel'");
+
+  expectVerifyFailure(R"mlir(
+    module {
+      func.func @bad_dict(%x: f32) -> f32 {
+        "demo.panel"() {meta = {snippet = "x[i] = 0"}} : () -> ()
+        return %x : f32
+      }
+    }
+  )mlir",
+                      "bad_dict.mlir", 4,
+                      "forbids unregistered StringAttr 'meta.snippet' on 'demo.panel'");
+
+  // 6. Reject code fragments disguised as enum registrations.
+  TerminalPrinter badCfgPrinter = printer;
+  badCfgPrinter.allowEnumStringAttr("demo.eval", "expr", {"$0 + $1"});
+  auto cfgErr = badCfgPrinter.validateConfiguration();
+  assert(bool(cfgErr) && "code fragment in allowedEnumStringAttrs must fail");
+  llvm::consumeError(std::move(cfgErr));
+
+  // 7. Linked compiler inspect reports strict_typed_terminal_attrs per exit.
+  Assembly assembly;
+  assembly.bind("frontend/python", [](Unit &) {});
+  assembly.bind("levels/algorithm/demo", [](Unit &u) {
+    u.boundaries.push_back(
+        {Boundary{"imported",
+                  [](OpPassManager &, const TargetProfile &) {
+                    return llvm::Error::success();
+                  },
+                  [](ModuleOp, const TargetProfile &) { return success(); }},
+         SourceRef{"test/TerminalTests.cpp", 10}});
+  });
+  static auto populateRulesExit = [](Unit &u, bool strict) {
+    u.boundaries.push_back(
+        {Boundary{"callable",
+                  [](OpPassManager &, const TargetProfile &) {
+                    return llvm::Error::success();
+                  },
+                  [](ModuleOp, const TargetProfile &) { return success(); }},
+         SourceRef{"test/TerminalTests.cpp", 11}});
+    TerminalPrinter p;
+    p.forbidCodeStringAttrs = strict;
+    p.operations["builtin.module"] =
+        PrintRule::regionFormat("", "", "", "", false);
+    p.package = [](DictionaryAttr, const auto &, llvm::raw_pwrite_stream &) {
+      return llvm::Error::success();
+    };
+    u.exit = Located<ExitImplementation>{
+        ExitImplementation{nullptr, std::move(p)},
+        SourceRef{"test/TerminalTests.cpp", 12}};
+  };
+  assembly.bind("exits/legacy",
+                +[](Unit &u) { populateRulesExit(u, false); });
+  assembly.bind("exits/strict",
+                +[](Unit &u) { populateRulesExit(u, true); });
+  auto manifestVal = llvm::cantFail(llvm::json::parse(R"json({
+    "levels": [{"name": "algorithm"}],
+    "nodes": {
+      "demo": {
+        "level": "algorithm",
+        "at": "entry",
+        "boundaries": ["imported"],
+        "path": ["demo@imported"],
+        "unit": "levels/algorithm/demo"
+      }
+    },
+    "exits": {
+      "legacy": {
+        "at": "demo@imported",
+        "boundaries": ["callable"],
+        "path": ["demo@imported", "legacy@callable"],
+        "unit": "exits/legacy"
+      },
+      "strict": {
+        "at": "demo@imported",
+        "boundaries": ["callable"],
+        "path": ["demo@imported", "strict@callable"],
+        "unit": "exits/strict"
+      }
+    },
+    "units": {
+      "frontend/python": {"owner": "frontend/python", "allowed": ["levels/algorithm/demo"]},
+      "levels/algorithm/demo": {"owner": "levels/algorithm/demo", "allowed": []},
+      "exits/legacy": {"owner": "exits/legacy", "allowed": ["levels/algorithm/demo"]},
+      "exits/strict": {"owner": "exits/strict", "allowed": ["levels/algorithm/demo"]}
+    },
+    "product": {"frontend": {"language": "python"}},
+    "runtimes": {}
+  })json"));
+  llvm::json::Object emptyCfg;
+  auto linked = llvm::cantFail(
+      InstalledProduct::link(assembly, *manifestVal.getAsObject(), emptyCfg));
+  const auto *exitsObj = linked.describe().getObject("exits");
+  if (exitsObj->getObject("legacy")->getBoolean("strict_typed_terminal_attrs") !=
+          false ||
+      exitsObj->getObject("strict")->getBoolean("strict_typed_terminal_attrs") !=
+          true)
+    std::abort();
+}
 } // namespace
 
 int main() {
@@ -301,5 +546,6 @@ int main() {
   testLocalPrinterAndTemplates(ctx);
   testLLVMIRTerminalPrinter(ctx);
   testLinkedLLVMIRCompiler();
+  testStrictTypedTerminalAttrs();
   return 0;
 }

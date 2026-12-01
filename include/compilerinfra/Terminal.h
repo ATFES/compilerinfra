@@ -5,8 +5,10 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Support/Error.h"
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -155,8 +157,14 @@ struct TerminalPrinter {
   std::map<std::string, std::string> runtimeSources;
   std::map<std::string, std::string> implementationSymbols;
   std::map<std::string, PrintRule> operations;
+  std::map<std::string, std::set<std::string>> allowedEnumStringAttrs;
   PackageFn package;
   Mode mode = Mode::Rules;
+  bool forbidCodeStringAttrs = false;
+
+  void allowEnumStringAttr(llvm::StringRef opName, llvm::StringRef attrName,
+                           std::initializer_list<llvm::StringRef> values);
+  llvm::Error validateConfiguration() const;
 
   static TerminalPrinter llvmIR(PackageFn package = {});
   mlir::LogicalResult verify(mlir::Operation *, const TargetProfile &) const;

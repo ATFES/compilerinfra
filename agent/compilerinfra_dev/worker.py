@@ -65,6 +65,17 @@ def serve(pipe, path, profile):
                         result = (None, exc.report)
                 elif op == "doctor":
                     result = handles[key].doctor()
+                elif op == "verify_spec":
+                    from compilerinfra.spec import verify_markdown_spec
+
+                    result = verify_markdown_spec(
+                        args["markdown_path"],
+                        handles[key],
+                        exit_name=args["exit_name"],
+                        through=args["through"],
+                        fence=args.get("fence", "python"),
+                        section=args.get("section"),
+                    )
                 elif op == "catalog":
                     result = (
                         catalogs[key].describe()

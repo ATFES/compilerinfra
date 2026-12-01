@@ -38,12 +38,55 @@ def _run_workspace_cli(argv: list[str]) -> int:
     return 0
 
 
+def _run_verify_spec_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="compilerinfra-dev verify-spec",
+        description="Verify fenced code blocks in a Markdown design spec against a compiler boundary.",
+    )
+    parser.add_argument("--library", type=Path)
+    parser.add_argument("--workspace", type=Path, default=Path.cwd())
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument(
+        "--profile", choices=["runtime", "development"], default="development"
+    )
+    parser.add_argument("--compiler", default="base")
+    parser.add_argument("markdown_path", type=Path, help="Markdown specification file")
+    parser.add_argument("--exit", "--exit-name", dest="exit_name", required=True, help="Target exit name")
+    parser.add_argument("--through", required=True, help="Boundary to verify (e.g. kir@canonical)")
+    parser.add_argument("--fence", default="python", help="Fenced block language tag (default: python)")
+    parser.add_argument("--section", default=None, help="Optional Markdown section heading filter")
+    parsed = parser.parse_args(argv)
+    scope = Scope(
+        parsed.workspace,
+        parsed.output_dir or parsed.workspace / ".work" / "development",
+        parsed.library,
+        parsed.profile,
+    )
+    try:
+        report = scope.verify_spec(
+            parsed.markdown_path,
+            parsed.exit_name,
+            parsed.through,
+            id=parsed.compiler,
+            fence=parsed.fence,
+            section=parsed.section,
+        )
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    finally:
+        scope.close()
+
+
 def options():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
             "Common one-shot actions: layout, components, inspect, explain, "
-            "doctor, bench-list, bench-describe <workload>, workspace gc [root], compile, derive, compare, impact."
+            "doctor, bench-list, bench-describe <workload>, verify-spec <md> --exit <exit> --through <boundary>, "
+            "workspace gc [root], compile, derive, compare, impact."
         ),
     )
     parser.add_argument("--library", type=Path)
@@ -164,6 +207,11 @@ def cli():
         idx = argv.index("workspace")
         if idx == 0 or (idx >= 2 and argv[0] == "--workspace"):
             raise SystemExit(_run_workspace_cli(argv[:idx] + argv[idx + 1 :]))
+    if "verify-spec" in argv:
+        idx = argv.index("verify-spec")
+        tail = argv[idx + 1 :]
+        if not (len(tail) == 1 and tail[0].lstrip().startswith("{")):
+            raise SystemExit(_run_verify_spec_cli(argv[:idx] + tail))
     asyncio.run(host(False))
 
 

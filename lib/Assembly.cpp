@@ -782,6 +782,10 @@ llvm::Expected<Compiler> Assembly::link(const Object &manifest,
       }
       (*status)["terminal_mode"] =
           printer.mode == TerminalPrinter::Mode::LLVMIR ? "llvmir" : "rules";
+      (*status)["strict_typed_terminal_attrs"] =
+          printer.mode == TerminalPrinter::Mode::LLVMIR
+              ? true
+              : printer.forbidCodeStringAttrs;
       {
         unsigned declCount = 0, localCount = 0;
         Array customOps;

@@ -204,3 +204,12 @@ class Compiler:
 
     def __del__(self):
         self.close()
+
+
+from .spec import (  # noqa: E402
+    SpecBlock,
+    SpecVerificationError,
+    extract_spec_blocks,
+    verify_markdown_spec,
+)
+

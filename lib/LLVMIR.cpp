@@ -12,6 +12,7 @@ namespace compilerinfra {
 TerminalPrinter TerminalPrinter::llvmIR(PackageFn package) {
   TerminalPrinter printer;
   printer.mode = Mode::LLVMIR;
+  printer.forbidCodeStringAttrs = true;
   printer.package = std::move(package);
   printer.llvmTranslate =
       [](mlir::ModuleOp mod) -> llvm::Expected<std::string> {

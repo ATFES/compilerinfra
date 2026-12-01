@@ -1,4 +1,6 @@
 #include "compilerinfra/Assembly.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cctype>
@@ -111,6 +113,12 @@ std::string formatAttributeValue(Attribute attr) {
   }
   if (auto sym = llvm::dyn_cast<FlatSymbolRefAttr>(attr))
     return sym.getValue().str();
+  if (auto ty = llvm::dyn_cast<TypeAttr>(attr)) {
+    std::string out;
+    llvm::raw_string_ostream os(out);
+    ty.getValue().print(os);
+    return out;
+  }
   std::string out;
   llvm::raw_string_ostream os(out);
   attr.print(os);
@@ -377,8 +385,163 @@ llvm::Error TargetProfile::checkImplementationForOp(llvm::StringRef key,
   return llvm::Error::success();
 }
 
+void TerminalPrinter::allowEnumStringAttr(
+    llvm::StringRef opName, llvm::StringRef attrName,
+    std::initializer_list<llvm::StringRef> values) {
+  auto &allowed = allowedEnumStringAttrs[(opName + "." + attrName).str()];
+  for (llvm::StringRef val : values)
+    allowed.insert(val.str());
+}
+
+namespace {
+bool isCleanEnumToken(llvm::StringRef token) {
+  if (token.empty())
+    return false;
+  for (unsigned char ch : token) {
+    if (std::isspace(ch))
+      return false;
+    switch (ch) {
+    case '(':
+    case ')':
+    case '[':
+    case ']':
+    case '{':
+    case '}':
+    case ';':
+    case '$':
+    case '%':
+    case '=':
+    case '+':
+    case '*':
+    case '/':
+    case '<':
+    case '>':
+    case '&':
+    case '|':
+    case '^':
+    case '~':
+    case '!':
+    case '?':
+    case '"':
+    case '\'':
+      return false;
+    default:
+      break;
+    }
+  }
+  return true;
+}
+
+LogicalResult verifyStrictTypedAttribute(
+    Operation *op, llvm::StringRef opName, llvm::StringRef attrPath,
+    Attribute attr,
+    const std::map<std::string, std::set<std::string>> &allowedEnums) {
+  if (auto strAttr = llvm::dyn_cast<StringAttr>(attr)) {
+    std::string key = (opName + "." + attrPath).str();
+    auto it = allowedEnums.find(key);
+    if (it == allowedEnums.end()) {
+      return op->emitError(
+                 "strict typed terminal verification forbids unregistered "
+                 "StringAttr '")
+             << attrPath << "' on '" << opName << "' (\""
+             << strAttr.getValue()
+             << "\"); represent types with TypeAttr, symbols with "
+                "SymbolRefAttr, constants with typed attributes, or register a "
+                "closed enum";
+    }
+    if (!it->second.count(strAttr.getValue().str())) {
+      return op->emitError("terminal StringAttr '")
+             << attrPath << "' on '" << opName << "' has value \""
+             << strAttr.getValue() << "\" outside registered closed enum '"
+             << key << "'";
+    }
+    return success();
+  }
+  if (llvm::isa<DenseStringElementsAttr>(attr)) {
+    return op->emitError(
+               "strict typed terminal verification forbids "
+               "DenseStringElementsAttr '")
+           << attrPath << "' on '" << opName << "'";
+  }
+  if (auto arrAttr = llvm::dyn_cast<ArrayAttr>(attr)) {
+    for (Attribute elem : arrAttr)
+      if (failed(verifyStrictTypedAttribute(op, opName, attrPath, elem,
+                                            allowedEnums)))
+        return failure();
+    return success();
+  }
+  if (auto dictAttr = llvm::dyn_cast<DictionaryAttr>(attr)) {
+    for (NamedAttribute sub : dictAttr) {
+      std::string subPath = (attrPath + "." + sub.getName().strref()).str();
+      if (failed(verifyStrictTypedAttribute(op, opName, subPath, sub.getValue(),
+                                            allowedEnums)))
+        return failure();
+    }
+    return success();
+  }
+  return success();
+}
+
+LogicalResult verifyStrictTypedOpAttrs(
+    Operation *op, llvm::StringRef opName,
+    const std::map<std::string, std::set<std::string>> &allowedEnums) {
+  if (opName == "builtin.module" || opName == "func.func")
+    return success();
+  bool isSymbolOp = llvm::isa<SymbolOpInterface>(op);
+  for (NamedAttribute na : op->getAttrs()) {
+    llvm::StringRef attrName = na.getName().strref();
+    if (attrName == "ci.implementation")
+      continue;
+    if (isSymbolOp && (attrName == SymbolTable::getSymbolAttrName() ||
+                       attrName == SymbolTable::getVisibilityAttrName())) {
+      auto symStr = llvm::dyn_cast<StringAttr>(na.getValue());
+      if (!symStr || !isCleanEnumToken(symStr.getValue())) {
+        return op->emitError("invalid symbol StringAttr '")
+               << attrName << "' on '" << opName << "'";
+      }
+      continue;
+    }
+    if (failed(verifyStrictTypedAttribute(op, opName, attrName, na.getValue(),
+                                          allowedEnums)))
+      return failure();
+  }
+  return success();
+}
+} // namespace
+
+llvm::Error TerminalPrinter::validateConfiguration() const {
+  for (const auto &[key, values] : allowedEnumStringAttrs) {
+    llvm::StringRef ref(key);
+    size_t dot = ref.rfind('.');
+    if (dot == llvm::StringRef::npos || dot == 0 || dot + 1 >= ref.size() ||
+        ref.substr(0, dot).find('.') == llvm::StringRef::npos ||
+        llvm::any_of(ref, [](unsigned char ch) { return std::isspace(ch); })) {
+      return llvm::createStringError(
+          "invalid allowedEnumStringAttrs key '" + key +
+          "'; expected '<dialect>.<op>.<attr>'");
+    }
+    if (values.empty()) {
+      return llvm::createStringError(
+          "allowedEnumStringAttrs entry '" + key +
+          "' must declare a non-empty closed enum set");
+    }
+    for (const std::string &val : values) {
+      if (!isCleanEnumToken(val)) {
+        return llvm::createStringError(
+            "allowedEnumStringAttrs entry '" + key +
+            "' contains code fragment or non-enum token \"" + val + "\"");
+      }
+    }
+  }
+  return llvm::Error::success();
+}
+
 LogicalResult TerminalPrinter::verify(Operation *root,
                                       const TargetProfile &target) const {
+  if (auto cfgErr = validateConfiguration()) {
+    root->emitError() << llvm::toString(std::move(cfgErr));
+    return failure();
+  }
   if (mode == Mode::LLVMIR) {
     if (!operations.empty())
       return root->emitError(
@@ -431,6 +594,10 @@ LogicalResult TerminalPrinter::verify(Operation *root,
                op->emitError("no terminal print rule for ") << opName;
                return WalkResult::interrupt();
              }
+             if (forbidCodeStringAttrs &&
+                 failed(verifyStrictTypedOpAttrs(op, opName,
+                                                 allowedEnumStringAttrs)))
+               return WalkResult::interrupt();
              if (failed(verifyContractOp(op, target)))
                return WalkResult::interrupt();
              auto binding = op->getAttrOfType<StringAttr>("ci.implementation");

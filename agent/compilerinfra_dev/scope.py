@@ -487,6 +487,28 @@ class Scope:
     def bench_describe(self, workload: str, id: str = "base"):
         return self._call_bench_query(id, "bench_describe", {"workload": workload})
 
+    def verify_spec(
+        self,
+        markdown_path: str | Path,
+        exit_name: str,
+        through: str,
+        *,
+        id: str = "base",
+        fence: str = "python",
+        section: str | None = None,
+    ):
+        key = self.key(id)
+        resolved = str(Path(markdown_path).resolve(strict=True))
+        return self.values[key].worker.call(
+            "verify_spec",
+            key,
+            markdown_path=resolved,
+            exit_name=exit_name,
+            through=through,
+            fence=fence,
+            section=section,
+        )
+
     async def measure(self, id, workload, output_dir, compilation_id=None):
         key = self.key(id)
         c = self.values[key]

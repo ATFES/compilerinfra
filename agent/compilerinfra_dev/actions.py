@@ -113,10 +113,29 @@ class Catalog:
                 dry_run=dry_run,
             )
 
+        def verify_spec(
+            markdown_path: str,
+            exit_name: str,
+            through: str,
+            fence: str = "python",
+            section: str | None = None,
+            compiler: str = "base",
+        ):
+            """Verify fenced code blocks in a Markdown design spec against a native compiler boundary."""
+            return scope.verify_spec(
+                markdown_path,
+                exit_name,
+                through,
+                id=compiler,
+                fence=fence,
+                section=section,
+            )
+
         action("doctor", doctor)
         action("bench-list", bench_list)
         action("bench-describe", bench_describe)
         action("workspace-gc", workspace_gc_action)
+        action("verify-spec", verify_spec)
         action("compile", compile_ir)
         if scope.profile == "runtime":
             return

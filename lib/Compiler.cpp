@@ -33,6 +33,10 @@ Compiler::Compiler(std::shared_ptr<const Definition> definition)
     : definition(std::move(definition)) {}
 
 static llvm::Error validateExit(const Exit &exit) {
+  if (auto cfgErr = exit.printer.validateConfiguration())
+    return llvm::createStringError("invalid terminal printer in exit " +
+                                   exit.name + ": " +
+                                   llvm::toString(std::move(cfgErr)));
   if (exit.printer.mode == TerminalPrinter::Mode::LLVMIR) {
     if (!exit.printer.operations.empty())
       return createStringError(
