@@ -53,7 +53,7 @@ private:
   static llvm::Expected<std::unique_ptr<Session>>
   create(std::shared_ptr<const Compiler::Definition> definition,
          const Exit &exit, mlir::MLIRContext *external,
-         const SessionOptions &options);
+         const SessionOptions &options, const StageRange &range = {});
   std::unique_ptr<Impl> impl;
 };
 

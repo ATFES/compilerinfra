@@ -103,6 +103,7 @@ struct SessionOptions {
 };
 
 class Session;
+struct StageRange;
 class Assembly;
 using Artifact = llvm::SmallVector<char, 0>;
 
@@ -116,6 +117,10 @@ public:
 
   llvm::Expected<std::unique_ptr<Session>>
   open(llvm::StringRef exit, const SessionOptions &options = {}) const;
+  // Construct only the pass pipelines needed for a bounded compilation.
+  llvm::Expected<std::unique_ptr<Session>>
+  open(llvm::StringRef exit, const SessionOptions &options,
+       const StageRange &range) const;
   // Embed in a product that already owns an MLIR context. The context must
   // outlive this session and be available for its exclusive use during calls.
   llvm::Expected<std::unique_ptr<Session>>

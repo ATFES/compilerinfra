@@ -261,6 +261,7 @@ struct Session::Impl {
   std::unique_ptr<mlir::MLIRContext> ownedContext;
   mlir::MLIRContext *context;
   std::vector<ExecutableStage> stages;
+  Bounds prepared;
 
   llvm::Expected<size_t> past(llvm::StringRef name) const {
     if (!name.contains('@'))
@@ -301,6 +302,8 @@ struct Session::Impl {
   }
 
   llvm::Error run(ModuleOp module, Bounds bounds, Observer observe) {
+    if (bounds.begin < prepared.begin || bounds.end > prepared.end)
+      return createStringError("requested stage outside the prepared session range");
     if (!module || module.getContext() != context)
       return createStringError(exit.name +
                                ": module must belong to the session context");
@@ -357,6 +360,8 @@ mlir::MLIRContext &Session::context() { return *impl->context; }
 
 void Session::printPipeline(llvm::raw_ostream &output) const {
   for (const ExecutableStage &stage : impl->stages) {
+    if (!stage.passes)
+      continue;
     output << stage.spec.name << ": ";
     stage.passes->printAsTextualPipeline(output);
     output << '\n';
@@ -366,7 +371,7 @@ void Session::printPipeline(llvm::raw_ostream &output) const {
 llvm::Expected<std::unique_ptr<Session>>
 Session::create(std::shared_ptr<const Compiler::Definition> definition,
                 const Exit &exit, mlir::MLIRContext *external,
-                const SessionOptions &options) {
+                const SessionOptions &options, const StageRange &range) {
   auto state = std::make_unique<Impl>(std::move(definition), exit,
                                       options.publishNumericalPermissions);
   const Frontend &frontend = state->definition->frontend;
@@ -382,7 +387,14 @@ Session::create(std::shared_ptr<const Compiler::Definition> definition,
     state->ownedContext = std::make_unique<mlir::MLIRContext>(dialects);
     state->context = state->ownedContext.get();
   }
-  for (const Stage &stage : exit.stages) {
+  for (const Stage &stage : exit.stages)
+    state->stages.push_back({stage, nullptr});
+  auto bounds = state->bounds(range);
+  if (!bounds)
+    return bounds.takeError();
+  state->prepared = *bounds;
+  for (size_t i = bounds->begin; i < bounds->end; ++i) {
+    const Stage &stage = state->stages[i].spec;
     auto passes = std::make_unique<mlir::PassManager>(
         state->context, ModuleOp::getOperationName());
     passes->enableVerifier();
@@ -417,7 +429,7 @@ Session::create(std::shared_ptr<const Compiler::Definition> definition,
             }));
       }
     }
-    state->stages.push_back({stage, std::move(passes)});
+    state->stages[i].passes = std::move(passes);
   }
   return std::unique_ptr<Session>(new Session(std::move(state)));
 }

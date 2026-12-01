@@ -98,10 +98,16 @@ static llvm::Expected<const Exit *> selectExit(llvm::ArrayRef<Exit> exits,
 
 llvm::Expected<std::unique_ptr<Session>>
 Compiler::open(llvm::StringRef name, const SessionOptions &options) const {
+  return open(name, options, {});
+}
+
+llvm::Expected<std::unique_ptr<Session>>
+Compiler::open(llvm::StringRef name, const SessionOptions &options,
+               const StageRange &range) const {
   auto exit = selectExit(exits(), name);
   if (!exit)
     return exit.takeError();
-  return Session::create(definition, **exit, nullptr, options);
+  return Session::create(definition, **exit, nullptr, options, range);
 }
 
 llvm::Expected<std::unique_ptr<Session>>

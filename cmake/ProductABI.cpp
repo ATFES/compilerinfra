@@ -336,14 +336,14 @@ static const char *compile(const ci_compiler *c, const char *exit,
     opts.publishNumericalPermissions = [&](Object perms) {
       numericalPermissions = std::move(perms);
     };
-  auto session = c->compiler.open(exit, opts);
-  if (!session)
-    return finish(error(session.takeError()));
   StageRange range;
   if (after)
     range.after = after;
   if (through)
     range.through = through;
+  auto session = c->compiler.open(exit, opts, range);
+  if (!session)
+    return finish(error(session.takeError()));
   auto bytes = (*session)->compile(
       llvm::MemoryBufferRef(
           llvm::StringRef(static_cast<const char *>(input), size), "root"),
