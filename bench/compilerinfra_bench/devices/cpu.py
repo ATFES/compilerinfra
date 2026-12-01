@@ -19,36 +19,117 @@ from ..provenance import command_version
 from . import DeviceAdapter, _UNSET
 
 
-def sample_native_call(
-    run: Callable[[], float],
+_MIN_INTERVAL_MS = 0.05
+_MAX_REPEAT = 65536
+
+
+def _run_interval(run: Callable[..., float], repeat: int, supports_repeat: bool) -> tuple[float, float]:
+    if supports_repeat:
+        per_call = float(run(repeat))
+        return per_call, per_call * repeat
+    if repeat == 1:
+        per_call = float(run())
+        return per_call, per_call
+    begin = time.perf_counter()
+    for _ in range(repeat):
+        run()
+    total = (time.perf_counter() - begin) * 1000.0
+    return total / repeat, total
+
+
+def _save_repeat(owner: Any, repeat: int) -> None:
+    if owner is None:
+        return
+    try:
+        owner._calibrated_repeat = repeat
+    except AttributeError:
+        pass
+
+
+def _sample(
+    run: Callable[..., float],
     settings: Any,
-    restore: Callable[[], None],
+    restore: Callable[[], None] | None = None,
     *,
     metadata: dict[str, Any] | None = None,
+    idempotent: bool | None = None,
+    supports_repeat: bool = False,
+    owner: Any = None,
 ) -> list[float]:
+    if idempotent is None:
+        idempotent = restore is None
+    restore_fn = restore if restore is not None else (lambda: None)
     if metadata is not None:
         metadata["cache_policy"] = "flush_cpu_64m" if settings.cache == "flush" else "warm"
     cache = np.empty(64 * 1024 * 1024, dtype=np.uint8) if settings.cache == "flush" else None
+    repeat = (
+        getattr(owner, "_calibrated_repeat", None)
+        if (idempotent and owner is not None)
+        else (None if idempotent else 1)
+    )
     for _ in range(settings.warmup):
-        restore()
-        run()
-    values = []
+        restore_fn()
+        _run_interval(run, repeat or 1, supports_repeat)
+
+    values: list[float] = []
     for _ in range(settings.samples):
-        restore()
-        if cache is not None:
-            cache.fill(0)
-        values.append(run())
+        if repeat is None:
+            probe_repeat = 1
+            while True:
+                restore_fn()
+                if cache is not None:
+                    cache.fill(0)
+                per_call, total = _run_interval(run, probe_repeat, supports_repeat)
+                if total >= _MIN_INTERVAL_MS or probe_repeat >= _MAX_REPEAT:
+                    repeat = probe_repeat
+                    _save_repeat(owner, repeat)
+                    break
+                if total <= 0:
+                    probe_repeat = min(_MAX_REPEAT, probe_repeat * 2)
+                else:
+                    probe_repeat = min(
+                        _MAX_REPEAT,
+                        max(probe_repeat * 2, int(_MIN_INTERVAL_MS / per_call) + 1),
+                    )
+        else:
+            restore_fn()
+            if cache is not None:
+                cache.fill(0)
+            per_call, _ = _run_interval(run, repeat, supports_repeat)
+        values.append(per_call)
+
+    if metadata is not None and repeat and repeat > 1:
+        metadata["timer_repeat"] = repeat
     return values
+
+
+def sample_native_call(
+    run: Callable[[], float],
+    settings: Any,
+    restore: Callable[[], None] | None = None,
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> list[float]:
+    return _sample(run, settings, restore, metadata=metadata)
 
 
 def sample_timer(
     timer: Any,
     settings: Any,
-    restore: Callable[[], None],
+    restore: Callable[[], None] | None = None,
     *,
     metadata: dict[str, Any] | None = None,
+    idempotent: bool | None = None,
 ) -> list[float]:
-    return sample_native_call(timer.run, settings, restore, metadata=metadata)
+    return _sample(
+        timer.run,
+        settings,
+        restore,
+        metadata=metadata,
+        idempotent=idempotent,
+        supports_repeat=bool(getattr(timer, "supports_repeat", False)),
+        owner=timer,
+    )
 
 
 def _ctype_name(value: Any) -> str:
@@ -92,6 +173,8 @@ class _Fill(ct.Structure):
 class NativeSequence:
     """Time a prepared sequence of C ABI kernels and fills in one native C++ steady_clock interval."""
 
+    supports_repeat = True
+
     def __init__(self, calls: tuple[Any, ...] | list[Any], *, work_dir: Path | str | None = None) -> None:
         bindings = tuple(
             binding
@@ -106,6 +189,7 @@ class NativeSequence:
         owners = []
         self.bindings = bindings
         self.arguments = {}
+        self._calibrated_repeat: int | None = None
         for binding in bindings:
             if not hasattr(binding, "function"):
                 if not (
@@ -164,27 +248,30 @@ template<size_t Width> void initialize(const Fill& fill) {
     for (size_t i = 0; i < fill.count; ++i)
         std::memcpy(data + i * Width, fill.value, Width);
 }
-extern "C" double measure(Call* calls, size_t count, Fill* fills, int32_t* status, size_t* failed) {
+extern "C" double measure(Call* calls, size_t count, Fill* fills, size_t repeat, int32_t* status, size_t* failed) {
+    if (repeat == 0) repeat = 1;
     auto begin = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < count; ++i) {
-        const auto& call = calls[i];
-        if (call.fill) {
-            const auto& fill = fills[call.fill - 1];
-            switch (fill.width) {
-            case 1: initialize<1>(fill); break;
-            case 2: initialize<2>(fill); break;
-            case 4: initialize<4>(fill); break;
-            case 8: initialize<8>(fill); break;
+    for (size_t rep = 0; rep < repeat; ++rep) {
+        for (size_t i = 0; i < count; ++i) {
+            const auto& call = calls[i];
+            if (call.fill) {
+                const auto& fill = fills[call.fill - 1];
+                switch (fill.width) {
+                case 1: initialize<1>(fill); break;
+                case 2: initialize<2>(fill); break;
+                case 4: initialize<4>(fill); break;
+                case 8: initialize<8>(fill); break;
+                }
+                continue;
             }
-            continue;
-        }
-        switch (call.signature) {
+            switch (call.signature) {
 """
             + "\n".join(cases)
             + """
+            }
         }
     }
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count() / static_cast<double>(repeat);
 }
 """
         )
@@ -215,17 +302,26 @@ extern "C" double measure(Call* calls, size_t count, Fill* fills, int32_t* statu
             ct.POINTER(_Call),
             ct.c_size_t,
             ct.POINTER(_Fill),
+            ct.c_size_t,
             ct.POINTER(ct.c_int32),
             ct.POINTER(ct.c_size_t),
         ]
         self.measure.restype = ct.c_double
 
-    def run(self) -> float:
+    def run(self, repeat: int = 1) -> float:
+        repeat = max(1, int(repeat))
         for binding in self.bindings:
             if hasattr(binding, "validate"):
                 binding.validate()
         status, failed = ct.c_int32(), ct.c_size_t()
-        elapsed = self.measure(self.calls, len(self.calls), self.fills, ct.byref(status), ct.byref(failed))
+        elapsed = self.measure(
+            self.calls,
+            len(self.calls),
+            self.fills,
+            repeat,
+            ct.byref(status),
+            ct.byref(failed),
+        )
         if status.value:
             self.bindings[failed.value].check_status(status.value, self.arguments[failed.value])
         for binding in self.bindings:
@@ -397,9 +493,9 @@ class CpuDeviceAdapter(DeviceAdapter):
         if call.native_measure is not None:
             return call
         if reset is _UNSET:
-            restore = lambda: call.reset() if call.reset is not None else None
+            restore = call.reset
         else:
-            restore = reset or (lambda: None)
+            restore = reset
         if native_source is not None and (
             hasattr(native_source, "native_call") or hasattr(native_source, "native_calls")
         ):
@@ -423,13 +519,23 @@ class CpuDeviceAdapter(DeviceAdapter):
             call.timing = "cpu_native_monotonic"
             return call
 
-        def run_host() -> float:
-            t0 = time.perf_counter()
-            call.launch()
-            return (time.perf_counter() - t0) * 1000.0
+        class _HostTimer:
+            supports_repeat = True
 
-        call.native_measure = lambda settings: sample_native_call(
-            run_host, settings, restore, metadata=call.metadata
+            def __init__(self, fn: Callable[[], Any]) -> None:
+                self._fn = fn
+                self._calibrated_repeat: int | None = None
+
+            def run(self, repeat: int = 1) -> float:
+                repeat = max(1, int(repeat))
+                t0 = time.perf_counter()
+                for _ in range(repeat):
+                    self._fn()
+                return (time.perf_counter() - t0) * 1000.0 / repeat
+
+        host_timer = _HostTimer(call.launch)
+        call.native_measure = lambda settings: sample_timer(
+            host_timer, settings, restore, metadata=call.metadata
         )
         call.timing = "cpu_monotonic"
         return call
