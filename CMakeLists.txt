@@ -97,6 +97,10 @@ if(standalone AND COMPILERINFRA_BUILD_TESTS)
     endif()
     add_test(NAME ci-${_ci_test_name}-tests COMMAND ci-${_ci_test_name}-tests)
   endforeach()
+  add_executable(ci-test-product-compile cmake/Main.cpp cmake/ProductABI.cpp test/CliProduct.cpp)
+  target_link_libraries(ci-test-product-compile PRIVATE CompilerInfraCore)
+  add_test(NAME ci-cli-help COMMAND ${CMAKE_COMMAND}
+    -DCLI=$<TARGET_FILE:ci-test-product-compile> -P ${CMAKE_CURRENT_SOURCE_DIR}/test/CliHelp.cmake)
 endif()
 
 add_library(CompilerInfraRuntime INTERFACE)

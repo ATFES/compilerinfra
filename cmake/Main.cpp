@@ -18,6 +18,13 @@ int main(int argc, char **argv) {
   bool layout = false, text = false, explain = false, doctor = false;
   for (int i = 1; i < argc; ++i) {
     std::string opt = argv[i];
+    if (opt == "-h" || opt == "--help") {
+      std::cout << "Usage: " << argv[0]
+                << " [--layout|--inspect|--doctor|--exit NAME [--after STAGE]"
+                   " [--through STAGE] [--text] [--explain] [--configuration JSON]"
+                   " [--input FILE] [--output FILE]]\n";
+      return 0;
+    }
     if (opt == "--layout" || opt == "--inspect")
       layout = true;
     else if (opt == "--doctor")
