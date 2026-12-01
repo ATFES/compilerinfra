@@ -10,6 +10,7 @@
 
 __pycache__/
 *.py[cod]
+/.pytest_cache/
 /agent/build/
 /agent/*.egg-info/
 

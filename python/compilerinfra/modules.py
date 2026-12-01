@@ -3,7 +3,10 @@
 import builtins
 import importlib
 from io import BytesIO
-from importlib.abc import ResourceReader
+try:
+    from importlib.resources.abc import ResourceReader
+except ImportError:
+    from importlib.abc import ResourceReader
 from importlib.abc import MetaPathFinder, Loader
 from importlib.util import spec_from_loader
 from pathlib import Path
@@ -14,25 +17,25 @@ from uuid import uuid4
 
 class PackageResources(ResourceReader):
     def __init__(self, files, directory):
-        self.files, self.directory = files, directory
+        self._files, self.directory = files, directory
 
     def open_resource(self, name):
         path = self.directory / name
-        if path not in self.files:
+        if path not in self._files:
             raise FileNotFoundError(name)
-        return BytesIO(self.files[path])
+        return BytesIO(self._files[path])
 
     def resource_path(self, name):
         raise FileNotFoundError(name)
 
     def is_resource(self, name):
-        return self.directory / name in self.files
+        return self.directory / name in self._files
 
     def contents(self):
         return {
             p.relative_to(self.directory).parts[0]
-            for p in self.files
-            if p.is_relative_to(self.directory)
+            for p in self._files
+            if p != self.directory and p.is_relative_to(self.directory)
         }
 
 
@@ -57,7 +60,7 @@ class ProductModules(MetaPathFinder, Loader):
             installed = Path(asset["path"])
             if kind == "frontend":
                 rel = Path("frontend") / installed.relative_to(
-                    "frontend", frontend["language"]
+                    Path("frontend") / frontend["language"]
                 )
             else:
                 unit = asset["unit"]
